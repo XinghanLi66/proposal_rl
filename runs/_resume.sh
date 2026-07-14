@@ -2,7 +2,7 @@
 # Resume pipeline from Step 3 (train.jsonl already built with 6041 examples)
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 export ANTHROPIC_BASE_URL=http://10.39.10.241:10001

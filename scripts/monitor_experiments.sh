@@ -10,7 +10,7 @@
 #   - NaN/Inf in loss or reward
 #   - verl crash signatures
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 
 ERROR_RE='(CUDA out of memory|Traceback \(most recent|RuntimeError|AssertionError|address already in use|ray\.init|FAILED|OOM killer|loss: nan|loss: inf|reward: nan|reward: inf|probability tensor contains|_dl_allocate_tls_init|ActorDiedError|SIGABRT|SIGKILL)'
 

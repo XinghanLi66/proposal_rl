@@ -2,7 +2,7 @@
 # SFT training via verl FSDP (torchrun, no DeepSpeed).
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 NGPU=${NGPU:-8}

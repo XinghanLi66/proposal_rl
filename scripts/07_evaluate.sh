@@ -2,7 +2,7 @@
 # Run FAS evaluation on a checkpoint (SFT or GRPO final).
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 CHECKPOINT=${CHECKPOINT:-runs/grpo/final}

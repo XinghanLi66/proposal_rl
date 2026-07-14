@@ -19,7 +19,7 @@
 # =============================================================================
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 cd "$REPO"
 
 # Local Claude service
@@ -56,14 +56,15 @@ if [[ "$PANE_COUNT" -lt 2 ]]; then
 fi
 
 # ---- STAGE 0: Ensure model is available ------------------------------------
+# Set MODEL_DIR to a local copy of Qwen2.5-7B-Instruct to skip the HF download.
 run_step "Model setup" bash -c "
-  MODEL_PATH=/newcpfs/user/sujianghao/model/Qwen/Qwen2.5-7B-Instruct
-  if [ -d \"\$MODEL_PATH\" ] && [ -f \"\$MODEL_PATH/config.json\" ]; then
+  MODEL_PATH=\"\${MODEL_DIR:-}\"
+  if [ -n \"\$MODEL_PATH\" ] && [ -d \"\$MODEL_PATH\" ] && [ -f \"\$MODEL_PATH/config.json\" ]; then
     echo 'Found Qwen2.5-7B-Instruct at' \"\$MODEL_PATH\"
     # Patch config to point at local path
     sed -i \"s|model_name_or_path:.*|model_name_or_path: \$MODEL_PATH|\" configs/base.yaml
   else
-    echo 'Qwen2.5-7B-Instruct not found locally — will download from HuggingFace during training.'
+    echo 'MODEL_DIR not set — will download Qwen2.5-7B-Instruct from HuggingFace during training.'
   fi
 "
 

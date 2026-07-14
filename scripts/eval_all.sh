@@ -7,7 +7,7 @@
 #   EXPS="exp01 exp02" bash scripts/eval_all.sh  # specific exps
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 SPLIT=${SPLIT:-test}
@@ -45,7 +45,7 @@ for cp in "${checkpoints[@]}"; do
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo " $exp"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    if /newcpfs/lxh/miniconda3/bin/conda run -n loongflow_ml --no-capture-output \
+    if conda run -n loongflow_ml --no-capture-output \
         python eval/evaluate.py \
             --config configs/base.yaml \
             --checkpoint "$cp" \
@@ -66,4 +66,4 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo "[eval_all] Done: $ok succeeded, $fail failed"
 echo ""
 echo "Summary table:"
-/newcpfs/lxh/miniconda3/bin/conda run -n loongflow_ml python eval/compare.py 2>/dev/null || true
+conda run -n loongflow_ml python eval/compare.py 2>/dev/null || true

@@ -2,7 +2,7 @@
 # Build FAISS-free embedding index for val and test splits.
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 LOG_DIR=runs/logs

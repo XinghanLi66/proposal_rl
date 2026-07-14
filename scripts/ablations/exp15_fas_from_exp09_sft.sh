@@ -18,7 +18,7 @@ REWARD_TYPE="fas"
 EXTRA_OVERRIDES=""
 
 # ── Locate exp09 SFT checkpoint (most recent complete run) ───────────────────
-_REPO=/newcpfs/lxh/agentic-training/proposal_rl
+_REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 _EXP09_CKPT=""
 for _d in $(ls -d "${_REPO}/runs/exps/exp09_top_k_refs_sft_rl_"*/sft/final \
             2>/dev/null | sort -r); do

@@ -11,7 +11,7 @@
 #   EXTRA_OVERRIDES — (optional) space-separated "key=value" pairs
 # ─────────────────────────────────────────────────────────────────────────────
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 cd "$REPO"
 
 NGPU=${NGPU:-8}
@@ -21,7 +21,7 @@ CONDA_ENV=loongflow_ml
 # Initialize conda when running in non-login shells (tmux, SSH exec, etc.)
 # where ~/.bashrc / conda init has not been sourced.
 if ! command -v conda &>/dev/null; then
-    _CONDA_BASE=/newcpfs/lxh/miniconda3
+    _CONDA_BASE="${CONDA_BASE:-$HOME/miniconda3}"
     if [[ -f "$_CONDA_BASE/etc/profile.d/conda.sh" ]]; then
         # shellcheck source=/dev/null
         source "$_CONDA_BASE/etc/profile.d/conda.sh"

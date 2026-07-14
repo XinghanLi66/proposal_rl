@@ -15,7 +15,7 @@
 #                         exp15 skips SFT by simply not calling the SFT functions
 # ─────────────────────────────────────────────────────────────────────────────
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 cd "$REPO"
 
 NGPU=${NGPU:-8}
@@ -29,7 +29,7 @@ export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-123}"
 
 # Initialize conda when running in non-login shells
 if ! command -v conda &>/dev/null; then
-    _CONDA_BASE=/newcpfs/lxh/miniconda3
+    _CONDA_BASE="${CONDA_BASE:-$HOME/miniconda3}"
     if [[ -f "$_CONDA_BASE/etc/profile.d/conda.sh" ]]; then
         source "$_CONDA_BASE/etc/profile.d/conda.sh"
     else

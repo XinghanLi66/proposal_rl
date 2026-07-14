@@ -2,7 +2,7 @@
 # Synthesize CoT proposals via the local Claude service.
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 # Use the local Claude service (same credentials as run_claude.sh)

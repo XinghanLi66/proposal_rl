@@ -3,7 +3,7 @@
 # Usage: bash scripts/01_fetch_refs.sh [--split train|val|test] [--limit N]
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 SPLIT=${SPLIT:-train}

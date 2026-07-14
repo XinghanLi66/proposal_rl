@@ -2,7 +2,7 @@
 # Build (reference list → proposal) dataset records from fetched refs.
 set -euo pipefail
 
-REPO=/newcpfs/lxh/agentic-training/proposal_rl
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
 SPLITS=${SPLITS:-"train val test"}

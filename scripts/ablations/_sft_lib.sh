@@ -21,7 +21,7 @@ SFT_OUTPUT_DIR="${REPO}/runs/sft/${_SFT_SUBDIR}"
 
 # Initialize conda in non-login shells
 if ! command -v conda &>/dev/null; then
-    _CONDA_BASE=/newcpfs/lxh/miniconda3
+    _CONDA_BASE="${CONDA_BASE:-$HOME/miniconda3}"
     if [[ -f "$_CONDA_BASE/etc/profile.d/conda.sh" ]]; then
         source "$_CONDA_BASE/etc/profile.d/conda.sh"
     else
