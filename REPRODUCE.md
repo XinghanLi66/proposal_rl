@@ -34,7 +34,7 @@ Notes:
 ## 2. Download the released dataset
 
 Download the released dataset from HuggingFace (placeholder:
-`TODO-HF-DATASET-URL`) and place the files under `runs/dataset/`:
+`https://huggingface.co/datasets/<HF_NAMESPACE>/arxiv-research-proposals-v1`) and place the files under `runs/dataset/`:
 
 ```
 runs/dataset/
