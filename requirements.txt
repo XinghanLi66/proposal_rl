@@ -1,0 +1,35 @@
+# proposal_rl — pinned dependencies
+#
+# Versions pinned from the environment used for all reported runs
+# (Python 3.11, CUDA 12.8, torch 2.10.0+cu128, 8x NVIDIA H800 80GB).
+# torch/vllm wheels below assume a CUDA 12.x driver; install the matching
+# +cuXXX torch build for your system if it differs.
+
+# Core training stack
+torch==2.10.0
+transformers==5.5.0
+peft==0.13.2
+verl==0.7.1          # SFT (FSDP) + RL (GRPO/RLOO) engine
+vllm==0.18.0         # rollout generation backend for verl RL
+ray==2.55.1          # verl RL launcher
+accelerate==1.7.0    # runtime dependency of transformers training utilities
+safetensors==0.7.0
+huggingface_hub==1.9.0
+omegaconf==2.3.0
+
+# Rewards / evaluation
+sentence-transformers==3.3.1
+numpy==1.26.4
+pandas==2.2.3
+pyarrow==23.0.1      # parquet I/O for dataset conversion
+
+# Data pipeline (Semantic Scholar fetch, CoT synthesis)
+anthropic==0.75.0
+httpx==0.28.1
+aiohttp==3.13.3
+PyYAML==6.0.3
+
+# Dashboard / TUI tooling
+flask==3.1.2
+rich==14.3.3
+textual==8.2.5
