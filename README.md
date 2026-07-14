@@ -2,7 +2,7 @@
 
 Training pipeline for **arXiv research proposal generation** via SFT + GRPO reinforcement learning. Given a paper's reference list, the model learns to generate a research proposal that aligns with the paper's actual abstract and future direction.
 
-Built on top of [Qwen2.5-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) and [TRL](https://github.com/huggingface/trl).
+Built on top of [Qwen2.5-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) and [verl](https://github.com/volcengine/verl).
 
 ---
 
@@ -39,24 +39,50 @@ runs/             Generated at runtime — datasets, checkpoints, logs (git-igno
 
 ---
 
+## Setup
+
+### 1. Python environment
+
+```bash
+conda create -n loongflow_ml python=3.11 -y
+conda activate loongflow_ml
+pip install -r requirements.txt
+```
+
+Versions in `requirements.txt` are pinned from the environment used for all reported runs (CUDA 12.8, torch 2.10.0+cu128, 8× NVIDIA H800 80GB). A CUDA 12.x-capable GPU setup is assumed; install the matching `+cuXXX` torch/vllm builds if your driver differs.
+
+### 2. Credentials
+
+```bash
+cp .env.example .env
+# then edit .env and set ANTHROPIC_API_KEY=sk-ant-...
+```
+
+All launcher scripts source `.env` automatically. `ANTHROPIC_BASE_URL` is optional and only needed when routing Claude API traffic through a proxy — leave it unset to use the official Anthropic API.
+
+### 3. Base model
+
+```bash
+python scripts/00_download_model.py   # downloads Qwen/Qwen2.5-7B-Instruct → runs/model_cache/
+```
+
+Or set `MODEL_DIR=/path/to/Qwen2.5-7B-Instruct` in `.env` to use an existing local copy.
+
+### External reproducibility scope
+
+- **Fully reproducible externally**: dataset building, CoT synthesis, SFT, GRPO/RLOO RL, FAS/PRS evaluation, the probe playground and the dashboards — you only need your own `ANTHROPIC_API_KEY`. See [`REPRODUCE.md`](REPRODUCE.md) for a step-by-step guide.
+- **Needs extra fixtures**: the MLS-Bench execution benchmark (`scripts/08_benchmark.sh`) requires the separately-released MLS-Bench task fixtures (TODO: release link) with `MLS_BENCH_ROOT` set in `.env`.
+- **Internal-only**: the large-scale arXiv TeX collection used to seed the raw metadata store. Not required — start from the released dataset instead (see `REPRODUCE.md`).
+
+---
+
 ## Quickstart
 
 ### 1. Environment
 
-```bash
-conda create -n loongflow_ml python=3.11
-conda activate loongflow_ml
-pip install trl==1.0.0 transformers peft torch deepspeed flash-attn \
-            sentence-transformers flask pyyaml httpx
-```
+Set up the conda env, `.env`, and base model as described in [Setup](#setup) above.
 
-### 2. Download base model
-
-```bash
-python scripts/00_download_model.py
-```
-
-### 3. Build dataset
+### 2. Build dataset
 
 ```bash
 bash scripts/01_fetch_refs.sh        # fetch reference metadata via Semantic Scholar
@@ -85,21 +111,21 @@ Data splits use arXiv papers from cs.LG / cs.AI / cs.CL / cs.CV / cs.IR / cs.NE 
 
 > **Note for FAS-trained models (exp07/08):** the val split is used as the *retrieval target* during training, so the model is implicitly optimised toward val-paper directions. Val-split eval scores for these models are therefore optimistic — use test-split scores for fair comparison.
 
-### 4. SFT
+### 3. SFT
 
 ```bash
 bash scripts/05_sft.sh
 # checkpoint → runs/sft/final/
 ```
 
-### 5. RL fine-tuning
+### 4. RL fine-tuning
 
 ```bash
 bash scripts/06_grpo.sh
 # checkpoint → runs/rl/final/
 ```
 
-### 6. Evaluate
+### 5. Evaluate
 
 ```bash
 bash scripts/07_evaluate.sh

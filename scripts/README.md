@@ -117,7 +117,7 @@ conda run -n loongflow_ml python dashboard/server.py --port 8080
 tail -f /tmp/exp01.log | grep -E '\[exp|Mini-run|mean_reward|Best hparam'
 
 # Tail the full training reward curve
-tail -f /newcpfs/lxh/agentic-training/proposal_rl/runs/exps/<EXP_ID>/logs/rl_<EXP_ID>.log \
+tail -f runs/exps/<EXP_ID>/logs/rl_<EXP_ID>.log \
   | grep -E 'reward|loss|step'
 
 # Watch for errors
@@ -128,7 +128,7 @@ tail -f /tmp/exp01.log | grep -iE 'error|warning|traceback|EADDR'
 
 ```bash
 # Show last reward from every active full-training log
-for f in /newcpfs/lxh/agentic-training/proposal_rl/runs/exps/*/logs/rl_exp*.log; do
+for f in runs/exps/*/logs/rl_exp*.log; do
     last=$(grep -o "'reward': [0-9.e-]*" "$f" | tail -1)
     echo "$(basename "$(dirname "$(dirname "$f")")"): $last"
 done
