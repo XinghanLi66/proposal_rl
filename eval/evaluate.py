@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -109,18 +110,32 @@ def generate_proposals(model, tokenizer, records, batch_size, max_new_tokens, de
     return proposals
 
 
-_PROXY_URL = "http://10.39.10.241:10001"
+def _anthropic_credentials() -> tuple[str, str]:
+    """API key (required) + base URL from the environment.
+
+    Unset ANTHROPIC_BASE_URL means the official Anthropic API is used.
+    """
+    api_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    if not api_key:
+        raise RuntimeError(
+            "ANTHROPIC_API_KEY is not set. Export it or add it to .env "
+            "(see .env.example). Set ANTHROPIC_BASE_URL only when routing "
+            "through a proxy."
+        )
+    base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+    return api_key, base_url.rstrip("/")
 
 
 def _call_claude_one(record: dict, model: str, max_new_tokens: int) -> str:
     """Call Claude API for one record. Returns raw response text."""
     import httpx
+    api_key, base_url = _anthropic_credentials()
     messages = [{"role": "user", "content": record["prompt"]}]
     try:
         resp = httpx.post(
-            f"{_PROXY_URL}/v1/messages",
+            f"{base_url}/v1/messages",
             headers={
-                "x-api-key": "123",
+                "x-api-key": api_key,
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
             },

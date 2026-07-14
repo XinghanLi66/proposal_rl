@@ -23,9 +23,6 @@ from pathlib import Path
 
 import numpy as np
 
-_PROXY_URL = "http://10.39.10.241:10001"
-
-
 def load_index(path: str | Path) -> dict:
     """Load a .npz FAS index. Returns dict with embeddings, arxiv_ids, abstracts."""
     data = np.load(path, allow_pickle=True)
@@ -133,9 +130,17 @@ class LLMJudgeFAS(FASEvaluator):
         self.encoder = SentenceTransformer(
             cfg.get("embed_model", "sentence-transformers/all-MiniLM-L6-v2")
         )
-        api_key = os.environ.get("ANTHROPIC_API_KEY") or "123"
+        api_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        if not api_key:
+            raise RuntimeError(
+                "ANTHROPIC_API_KEY is not set (required for the llm_judge FAS "
+                "strategy). Export it or add it to .env (see .env.example)."
+            )
         self.client = anthropic.Anthropic(
-            api_key=api_key, base_url=_PROXY_URL, timeout=120.0, max_retries=2
+            api_key=api_key,
+            base_url=os.environ.get("ANTHROPIC_BASE_URL") or None,
+            timeout=120.0,
+            max_retries=2,
         )
 
     def _judge(self, proposal: str, abstract: str) -> float:

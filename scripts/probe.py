@@ -111,14 +111,21 @@ def _word_cosine(a: str, b: str) -> float:
     return dot / (na * nb) if na > 0 and nb > 0 else 0.0
 
 
-_PROXY_URL = "http://10.39.10.241:10001"
-
-
 def _claude_client():
-    import os
     import anthropic
-    api_key = os.environ.get("ANTHROPIC_API_KEY") or "123"
-    return anthropic.Anthropic(api_key=api_key, base_url=_PROXY_URL, timeout=3000.0, max_retries=2)
+    api_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    if not api_key:
+        raise RuntimeError(
+            "ANTHROPIC_API_KEY is not set. Export it or add it to .env "
+            "(see .env.example). Set ANTHROPIC_BASE_URL only when routing "
+            "through a proxy."
+        )
+    return anthropic.Anthropic(
+        api_key=api_key,
+        base_url=os.environ.get("ANTHROPIC_BASE_URL") or None,
+        timeout=3000.0,
+        max_retries=2,
+    )
 
 
 def synthesize_cot(record: dict, model: str, max_tokens: int, temperature: float) -> tuple[str, float]:

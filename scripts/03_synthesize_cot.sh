@@ -5,9 +5,8 @@ set -euo pipefail
 REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
-# Use the local Claude service (same credentials as run_claude.sh)
-export ANTHROPIC_BASE_URL=http://10.39.10.241:10001
-export ANTHROPIC_AUTH_TOKEN=123
+# Load local environment (ANTHROPIC_API_KEY etc.) if present — see .env.example
+if [[ -f "$REPO/.env" ]]; then set -a; source "$REPO/.env"; set +a; fi
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 
 LIMIT=${LIMIT:-}

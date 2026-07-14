@@ -22,10 +22,10 @@ NGPU=${NGPU:-8}
 DASHBOARD_PORT=${DASHBOARD_PORT:-8080}
 CONDA_ENV=loongflow_ml
 
-# Proxy credentials for Claude API (CoT synthesis + LLM-based prompt builders)
-export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://10.39.10.241:10001}"
-export ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-123}"
-export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-123}"
+# Claude API credentials (CoT synthesis + LLM-based prompt builders):
+# loaded from .env if present — see .env.example. ANTHROPIC_API_KEY is
+# required; ANTHROPIC_BASE_URL is optional (proxy routing only).
+if [[ -f "$REPO/.env" ]]; then set -a; source "$REPO/.env"; set +a; fi
 
 # Initialize conda when running in non-login shells
 if ! command -v conda &>/dev/null; then

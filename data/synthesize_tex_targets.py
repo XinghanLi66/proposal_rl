@@ -38,9 +38,6 @@ from data.synthesize_cot import _extract_ref_text, extract_proposal_text, simple
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-_PROXY_URL = "http://10.39.10.241:10001"
-
-
 TEX_SYNTHESIS_SYSTEM = """\
 You are creating high-quality supervised training targets for a research-proposal model.
 You will receive a paper's reference-conditioned prompt, original abstract, and selected
@@ -507,54 +504,27 @@ def score_target_quality(text: str) -> dict:
     }
 
 
-_REACHABLE_PROXY_CACHE: dict[str, bool] = {}
-
-
-def _probe_url(url: str, timeout: float = 1.0) -> bool:
-    """Return True if url TCP-connects within timeout seconds (cached per process)."""
-    import socket
-    import urllib.parse
-    if url in _REACHABLE_PROXY_CACHE:
-        return _REACHABLE_PROXY_CACHE[url]
-    try:
-        p = urllib.parse.urlparse(url)
-        host = p.hostname or ""
-        port = p.port or 80
-        with socket.create_connection((host, port), timeout=timeout):
-            result = True
-    except Exception:
-        result = False
-    _REACHABLE_PROXY_CACHE[url] = result
-    return result
-
-
 def _proxy_credentials() -> tuple[str, str]:
+    """Anthropic credentials from the environment.
+
+    ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) is required; ANTHROPIC_BASE_URL
+    is optional and only needed when routing through a proxy.
+    """
     api_key = (
         os.environ.get("ANTHROPIC_API_KEY")
         or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-        or "123"
     )
-    env_url = os.environ.get("ANTHROPIC_BASE_URL") or os.environ.get("ANTHROPIC_PROXY_URL")
-    if env_url:
-        env_url = env_url.rstrip("/")
-        # If env URL is not the default proxy, verify reachability before trusting it.
-        # This prevents a dead env proxy (e.g. 10.39.17.12) from blocking the healthy default.
-        if env_url != _PROXY_URL and not _probe_url(env_url):
-            log.warning("env proxy %s unreachable; using default %s", env_url, _PROXY_URL)
-            env_url = _PROXY_URL
-        base_url = env_url
-    else:
-        base_url = _PROXY_URL
-    return api_key, base_url
-
-
-def _proxy_url_candidates(primary: str) -> list[str]:
-    candidates: list[str] = []
-    for url in (primary, _PROXY_URL):
-        url = url.rstrip("/")
-        if url and url not in candidates:
-            candidates.append(url)
-    return candidates
+    if not api_key:
+        raise RuntimeError(
+            "ANTHROPIC_API_KEY is not set. Export it or add it to .env "
+            "(see .env.example)."
+        )
+    base_url = (
+        os.environ.get("ANTHROPIC_BASE_URL")
+        or os.environ.get("ANTHROPIC_PROXY_URL")
+        or "https://api.anthropic.com"
+    )
+    return api_key, base_url.rstrip("/")
 
 
 def _claude_client(timeout: float = 300.0, max_retries: int = 2) -> anthropic.AsyncAnthropic:
@@ -773,30 +743,18 @@ async def synthesize_tex_target_async(
             tex_excerpt=context["tex_excerpt"],
         ),
     }]
-    last_exc: Exception | None = None
-    text = ""
-    for candidate_url in _proxy_url_candidates(base_url):
-        try:
-            text = await _call_streaming(
-                base_url=candidate_url,
-                api_key=api_key,
-                model=model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                system=TEX_SYNTHESIS_SYSTEM,
-                messages=messages,
-                connect_timeout=connect_timeout,
-                chunk_timeout=chunk_timeout,
-                max_retries=0 if candidate_url != _PROXY_URL else 2,
-            )
-            break
-        except RuntimeError as exc:
-            last_exc = exc
-            if candidate_url == _PROXY_URL:
-                raise
-            log.warning("streaming proxy %s failed; falling back to %s", candidate_url, _PROXY_URL)
-    else:
-        raise RuntimeError(f"streaming proxy request failed: {last_exc!r}")
+    text = await _call_streaming(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        system=TEX_SYNTHESIS_SYSTEM,
+        messages=messages,
+        connect_timeout=connect_timeout,
+        chunk_timeout=chunk_timeout,
+        max_retries=2,
+    )
     return build_result_record(record, context, text, model, temperature)
 
 
@@ -832,30 +790,18 @@ def synthesize_tex_target(
             tex_excerpt=context["tex_excerpt"],
         ),
     }]
-    last_exc: Exception | None = None
-    text = ""
-    for candidate_url in _proxy_url_candidates(base_url):
-        try:
-            text = _call_streaming_sync(
-                base_url=candidate_url,
-                api_key=api_key,
-                model=resolved_model,
-                max_tokens=resolved_max_tokens,
-                temperature=temperature,
-                system=TEX_SYNTHESIS_SYSTEM,
-                messages=messages,
-                connect_timeout=connect_timeout,
-                chunk_timeout=chunk_timeout,
-                max_retries=0 if candidate_url != _PROXY_URL else 2,
-            )
-            break
-        except RuntimeError as exc:
-            last_exc = exc
-            if candidate_url == _PROXY_URL:
-                raise
-            log.warning("streaming proxy %s failed; falling back to %s", candidate_url, _PROXY_URL)
-    else:
-        raise RuntimeError(f"streaming proxy request failed: {last_exc!r}")
+    text = _call_streaming_sync(
+        base_url=base_url,
+        api_key=api_key,
+        model=resolved_model,
+        max_tokens=resolved_max_tokens,
+        temperature=temperature,
+        system=TEX_SYNTHESIS_SYSTEM,
+        messages=messages,
+        connect_timeout=connect_timeout,
+        chunk_timeout=chunk_timeout,
+        max_retries=2,
+    )
     return build_result_record(record, context, text, resolved_model, temperature)
 
 

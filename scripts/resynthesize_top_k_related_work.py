@@ -31,11 +31,6 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-# Proxy credentials (mirror _combined_lib.sh defaults)
-os.environ.setdefault("ANTHROPIC_BASE_URL", "http://10.39.10.241:10001")
-os.environ.setdefault("ANTHROPIC_AUTH_TOKEN", "123")
-os.environ.setdefault("ANTHROPIC_API_KEY", "123")
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",

@@ -30,7 +30,6 @@ log = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
 
-_PROXY_URL = "http://10.39.10.241:10001"
 _DEFAULT_MODEL = "claude-sonnet-4-6"
 
 # ── Shared templates (must match data/build_dataset.py) ──────────────────────
@@ -111,20 +110,35 @@ def _compact_ref_list(refs: list[dict]) -> str:
 
 # ── Claude helpers ────────────────────────────────────────────────────────────
 
+def _anthropic_credentials() -> tuple[str, str | None]:
+    """API key (required) + optional base URL from the environment.
+
+    Unset ANTHROPIC_BASE_URL means the official Anthropic API is used.
+    """
+    api_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    if not api_key:
+        raise RuntimeError(
+            "ANTHROPIC_API_KEY is not set. Export it or add it to .env "
+            "(see .env.example). Set ANTHROPIC_BASE_URL only when routing "
+            "through a proxy."
+        )
+    return api_key, os.environ.get("ANTHROPIC_BASE_URL") or None
+
+
 def _claude_client():
     import anthropic
-    api_key = os.environ.get("ANTHROPIC_API_KEY") or "123"
+    api_key, base_url = _anthropic_credentials()
     return anthropic.Anthropic(
-        api_key=api_key, base_url=_PROXY_URL, timeout=120.0, max_retries=2
+        api_key=api_key, base_url=base_url, timeout=120.0, max_retries=2
     )
 
 
 def _call_claude(client, model: str, prompt: str, max_tokens: int = 512) -> str:
-    """Call Claude via the proxy using raw httpx so we can decode with errors='replace'.
+    """Call Claude using raw httpx so we can decode with errors='replace'.
 
-    The proxy at _PROXY_URL sometimes returns non-UTF-8 bytes in the SSE stream;
-    the Anthropic SDK's streaming path raises UnicodeDecodeError on every such
-    response.  Bypassing the SDK and decoding ourselves avoids that.
+    Some proxy backends return non-UTF-8 bytes in the SSE stream; the Anthropic
+    SDK's streaming path raises UnicodeDecodeError on every such response.
+    Bypassing the SDK and decoding ourselves avoids that.
     """
     import httpx as _httpx
     import json as _json

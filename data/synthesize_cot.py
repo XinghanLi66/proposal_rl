@@ -251,11 +251,11 @@ def main():
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
 
-    if not os.environ.get("ANTHROPIC_AUTH_TOKEN") and not os.environ.get("ANTHROPIC_API_KEY"):
+    if not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
         raise ValueError(
-            "No Claude credentials found. "
-            "Export ANTHROPIC_AUTH_TOKEN + ANTHROPIC_BASE_URL (local service) "
-            "or ANTHROPIC_API_KEY (Anthropic API)."
+            "ANTHROPIC_API_KEY is not set. Export it or add it to .env "
+            "(see .env.example). Set ANTHROPIC_BASE_URL only when routing "
+            "through a proxy."
         )
 
     cfg = load_config(args.config)
