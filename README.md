@@ -115,7 +115,7 @@ Data splits use arXiv papers from cs.LG / cs.AI / cs.CL / cs.CV / cs.IR / cs.NE 
 
 ```bash
 bash scripts/05_sft.sh
-# checkpoint → runs/sft/final/
+# checkpoint → runs/sft/<strategy>/final/
 ```
 
 ### 4. RL fine-tuning
@@ -128,8 +128,8 @@ bash scripts/06_grpo.sh
 ### 5. Evaluate
 
 ```bash
-bash scripts/07_evaluate.sh
-# results → runs/eval/
+CHECKPOINT=runs/rl/final SPLIT=test bash scripts/07_evaluate.sh
+# results → <checkpoint>/eval_results/summary.json
 ```
 
 ---
