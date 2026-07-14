@@ -36,15 +36,11 @@ from omegaconf import OmegaConf
 
 
 def _find_model(cfg: dict) -> str:
-    candidates = [
-        cfg.get("model_name_or_path", ""),
-        "/newcpfs/user/yuanqianhao/hf_models/Qwen/Qwen2.5-7B-Instruct",
-        "/newcpfs/user/gaochaochen/huimu/CodePrMP/models/Qwen2.5-7B-Instruct",
-    ]
-    for p in candidates:
-        if p and Path(p).exists() and (Path(p) / "config.json").exists():
-            return p
-    raise FileNotFoundError("Base model not found. Set model_name_or_path in config.")
+    """Resolve the base model: MODEL_DIR env var > config value > HF hub id."""
+    env_dir = os.environ.get("MODEL_DIR")
+    if env_dir:
+        return env_dir
+    return cfg.get("model_name_or_path") or "Qwen/Qwen2.5-7B-Instruct"
 
 
 def _smoke_cfg(output_dir: str) -> dict:
@@ -75,7 +71,7 @@ def main():
     parser.add_argument("--config", default="configs/base.yaml")
     parser.add_argument("--smoke", action="store_true",
                         help="Run a 1-epoch smoke test without a config file")
-    parser.add_argument("--output", default="/newcpfs/lxh/agentic-training/proposal_rl/runs/smoke_sft",
+    parser.add_argument("--output", default=str(Path(_REPO_ROOT) / "runs" / "smoke_sft"),
                         help="Output dir for --smoke")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()

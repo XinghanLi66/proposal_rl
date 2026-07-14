@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -47,15 +48,11 @@ log = logging.getLogger(__name__)
 
 
 def _find_model(cfg: dict) -> str:
-    candidates = [
-        cfg.get("model_name_or_path", ""),
-        "/newcpfs/user/yuanqianhao/hf_models/Qwen/Qwen2.5-7B-Instruct",
-        "/newcpfs/user/gaochaochen/huimu/CodePrMP/models/Qwen2.5-7B-Instruct",
-    ]
-    for p in candidates:
-        if p and Path(p).exists() and (Path(p) / "config.json").exists():
-            return p
-    raise FileNotFoundError("Base model not found. Set model_name_or_path in config.")
+    """Resolve the base model: MODEL_DIR env var > config value > HF hub id."""
+    env_dir = os.environ.get("MODEL_DIR")
+    if env_dir:
+        return env_dir
+    return cfg.get("model_name_or_path") or "Qwen/Qwen2.5-7B-Instruct"
 
 
 def build_rl_parquet(

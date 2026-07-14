@@ -551,7 +551,7 @@ picks it up instantly, no manual syncing needed.
 ## Launching a sweep (CLI)
 
 ```bash
-cd /newcpfs/lxh/agentic-training/proposal_rl
+cd /path/to/proposal_rl
 
 # Full sweep — all checkpoints × all strategies × 20 samples
 python benchmark/sweep.py
@@ -639,7 +639,7 @@ BenchmarkPipeline(cfg, task, run_dir, slot_pool=pool).start()
 | `ANTHROPIC_API_KEY` | Required for API-mode proposal generation |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | `1` — speeds up worker startup |
 
-**Conda env for training:** `/newcpfs/lxh/miniconda3/envs/loongflow_ml`
+**Conda env for training:** `loongflow_ml` (see requirements.txt)
 
 ---
 

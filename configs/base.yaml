@@ -1,11 +1,16 @@
 # ============================================================
 # proposal_rl — base configuration
-# All paths are absolute. Dataset files are derived from runs_dir.
+# Relative paths resolve against the repository root: every
+# launcher script does `cd "$REPO"` before invoking python, and
+# direct python invocations should be run from the repo root.
 # ============================================================
 
 # --- Paths ---
-arxiv_root: /newcpfs/lxh/agentic-training/data/arxiv/papers
-runs_dir: /newcpfs/lxh/agentic-training/proposal_rl/runs
+# arxiv_root: local arXiv metadata store (YYYY/MM/<id>/ layout) used by the
+# internal large-scale data-collection step. Not needed if you start from the
+# released dataset (see REPRODUCE.md) — point it elsewhere via this key.
+arxiv_root: data/arxiv/papers
+runs_dir: runs
 
 # --- Data splits (temporal, strict) ---
 train_months: ["2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10"]
@@ -31,8 +36,10 @@ cot:
   concurrency: 8
 
 # --- Model ---
-model_name_or_path: "/newcpfs/lxh/agentic-training/proposal_rl/runs/model_cache/models--Qwen--Qwen2.5-7B-Instruct/snapshots/a09a35458c702b33eeacc393d103063234e8bc28"
-model_cache_dir: /newcpfs/lxh/agentic-training/proposal_rl/runs/model_cache
+# HF hub id or a local model directory. The MODEL_DIR env var (if set)
+# takes precedence in the training/eval entry points.
+model_name_or_path: "Qwen/Qwen2.5-7B-Instruct"
+model_cache_dir: runs/model_cache
 
 # --- Conditioning prompt strategy ---
 prompt_builder:

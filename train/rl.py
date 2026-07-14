@@ -76,28 +76,26 @@ from omegaconf import OmegaConf
 
 
 def _find_model(cfg: dict) -> str:
-    candidates = [
-        cfg.get("model_name_or_path", ""),
-        "/newcpfs/user/yuanqianhao/hf_models/Qwen/Qwen2.5-7B-Instruct",
-        "/newcpfs/user/gaochaochen/huimu/CodePrMP/models/Qwen2.5-7B-Instruct",
-    ]
-    for p in candidates:
-        if p and Path(p).exists() and (Path(p) / "config.json").exists():
-            return p
-    raise FileNotFoundError("Base model not found. Set model_name_or_path in config.")
+    """Resolve the base model: MODEL_DIR env var > config value > HF hub id."""
+    env_dir = os.environ.get("MODEL_DIR")
+    if env_dir:
+        return env_dir
+    return cfg.get("model_name_or_path") or "Qwen/Qwen2.5-7B-Instruct"
 
 
 def _smoke_cfg(output_dir: str) -> dict:
     """Minimal config for a 1-step smoke test — no config file required.
     Output goes to /dev/shm (tmpfs, ~1.3T free) not /tmp (often 100% full)."""
     base_runs = str(Path(_REPO_ROOT) / "runs")
-    model_path = _find_model({
-        "model_name_or_path": str(
-            Path(_REPO_ROOT) / "runs/model_cache"
-            / "models--Qwen--Qwen2.5-7B-Instruct"
-            / "snapshots/a09a35458c702b33eeacc393d103063234e8bc28"
-        ),
-    })
+    _local_snap = (
+        Path(_REPO_ROOT) / "runs/model_cache"
+        / "models--Qwen--Qwen2.5-7B-Instruct"
+        / "snapshots/a09a35458c702b33eeacc393d103063234e8bc28"
+    )
+    model_path = _find_model(
+        {"model_name_or_path": str(_local_snap)}
+        if (_local_snap / "config.json").exists() else {}
+    )
     return {
         "runs_dir": base_runs,
         "model_name_or_path": model_path,
@@ -130,7 +128,7 @@ def main():
                         help="Experiment config YAML (ignored when --smoke is set)")
     parser.add_argument("--smoke", action="store_true",
                         help="Run a 1-step smoke test without a config file")
-    parser.add_argument("--output", default="/newcpfs/lxh/agentic-training/proposal_rl/runs/smoke_rl",
+    parser.add_argument("--output", default=str(Path(_REPO_ROOT) / "runs" / "smoke_rl"),
                         help="Output dir for --smoke")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
@@ -299,7 +297,7 @@ def main():
         "ray_kwargs": {
             "ray_init": {
                 "num_cpus": max(n_gpu * 4, 32),
-                # Ray sockets/IPC must be on a local filesystem — NFS (e.g. /newcpfs)
+                # Ray sockets/IPC must be on a local filesystem — NFS mounts
                 # does not support Unix domain sockets (EOPNOTSUPP).
                 "_temp_dir": "/dev/shm/ray_tmp",
                 # PPL: cap object store so the default 200 GB reservation doesn't leave

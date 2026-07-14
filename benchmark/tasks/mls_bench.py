@@ -10,12 +10,23 @@ import csv
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import ClassVar
 
 from benchmark.tasks.base import AbstractBenchmarkTask
 
-_MLS_BENCH_ROOT = Path("/newcpfs/lxh/MLS-Bench")
+def _mls_bench_root() -> Path:
+    """Root of a local MLS-Bench checkout, taken from the MLS_BENCH_ROOT env var."""
+    root = os.environ.get("MLS_BENCH_ROOT")
+    if not root:
+        raise RuntimeError(
+            "MLS_BENCH_ROOT environment variable is not set. MLS-Bench tasks "
+            "require a local MLS-Bench checkout (benchmark fixtures are released "
+            "separately). Set MLS_BENCH_ROOT to its root directory, e.g. in .env."
+        )
+    return Path(root)
+
 _THIS_DIR = Path(__file__).parent
 _BENCHMARK_DIR = Path(__file__).parent.parent
 
@@ -61,21 +72,26 @@ class MLSBenchTask(AbstractBenchmarkTask):
     edit_file: ClassVar[str] = ""       # relative to workspace, e.g. "pytorch-vision/custom_schedule.py"
     edit_start: ClassVar[int] = 0
     edit_end: ClassVar[int] = 0
-    edit_template: ClassVar[Path | None] = None  # source template file
+    edit_template_rel: ClassVar[str] = ""  # template file, relative to MLS_BENCH_ROOT
 
-    python_bin: ClassVar[str] = "/newcpfs/lxh/miniconda3/envs/loongflow_ml/bin/python"
+    # Python interpreter used to run the MLS-Bench evaluation subprocess.
+    python_bin: ClassVar[str] = os.environ.get("MLS_PYTHON_BIN", sys.executable)
+
+    @property
+    def edit_template(self) -> Path:
+        return _mls_bench_root() / self.edit_template_rel
 
     @property
     def _task_dir(self) -> Path:
-        return _MLS_BENCH_ROOT / "tasks" / self.mls_task_name
+        return _mls_bench_root() / "tasks" / self.mls_task_name
 
     @property
     def _pkg_dir(self) -> Path:
-        return _MLS_BENCH_ROOT / "vendor" / "external_packages" / self.pkg_name
+        return _mls_bench_root() / "vendor" / "external_packages" / self.pkg_name
 
     @property
     def _data_root(self) -> Path:
-        return _MLS_BENCH_ROOT / "vendor" / "data"
+        return _mls_bench_root() / "vendor" / "data"
 
     def baseline_metric(self) -> float:
         return self._baseline_values[self.active_subtasks[0]]
@@ -173,7 +189,7 @@ class DlLrScheduleTask(MLSBenchTask):
     edit_file = "pytorch-vision/custom_schedule.py"
     edit_start = 246
     edit_end = 269
-    edit_template = _MLS_BENCH_ROOT / "tasks" / "dl-lr-schedule" / "edits" / "custom_template.py"
+    edit_template_rel = "tasks/dl-lr-schedule/edits/custom_template.py"
 
     @property
     def metric_name(self) -> str:
@@ -220,7 +236,7 @@ class DlActivationFunctionTask(MLSBenchTask):
     edit_file = "pytorch-vision/custom_activation.py"
     edit_start = 32
     edit_end = 49
-    edit_template = _MLS_BENCH_ROOT / "tasks" / "dl-activation-function" / "edits" / "custom_template.py"
+    edit_template_rel = "tasks/dl-activation-function/edits/custom_template.py"
 
     @property
     def metric_name(self) -> str:
@@ -275,7 +291,7 @@ class CvDataAugmentationTask(MLSBenchTask):
     edit_file = "pytorch-vision/custom_augment.py"
     edit_start = 246
     edit_end = 275
-    edit_template = _MLS_BENCH_ROOT / "tasks" / "cv-data-augmentation" / "edits" / "custom_template.py"
+    edit_template_rel = "tasks/cv-data-augmentation/edits/custom_template.py"
 
     @property
     def metric_name(self) -> str:

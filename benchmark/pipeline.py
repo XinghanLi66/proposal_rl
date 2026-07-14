@@ -212,7 +212,7 @@ class BenchmarkConfig:
     run_id: str             # unique run identifier
     gpu_device: str = "0"   # CUDA device for eval
     max_workers: int = 2    # parallel worker count
-    claude_cmd: str = "/newcpfs/lxh/claude-home-agent1/run_claude.sh"
+    claude_cmd: str = os.environ.get("CLAUDE_CMD", "claude")  # Claude Code CLI launcher
     conda_env: str | None = None
     is_api: bool = False    # True = use Claude API, not checkpoint
     api_model: str = "claude-opus-4-6"
@@ -437,8 +437,7 @@ class BenchmarkPipeline:
             else:
                 # Run generation in a subprocess with the correct CUDA-enabled python
                 # (the loongflow_ml env has cu128/CUDA=True; default python may not)
-                python_bin = self.config.conda_env or \
-                    "/newcpfs/lxh/miniconda3/envs/loongflow_ml/bin/python"
+                python_bin = self.config.conda_env or sys.executable
                 return self._generate_via_subprocess(
                     record, python_bin, gpu_device=gpu_device, machine=machine
                 )

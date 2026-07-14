@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -351,17 +352,13 @@ def load_model_and_tokenizer(checkpoint: Path, base_model: str | None, cfg: dict
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Device: {device}")
 
-    base_path = base_model or cfg.get("model_name_or_path")
-    candidates = [
-        base_path,
-        "/newcpfs/user/yuanqianhao/hf_models/Qwen/Qwen2.5-7B-Instruct",
-        "/newcpfs/user/gaochaochen/huimu/CodePrMP/models/Qwen2.5-7B-Instruct",
-    ]
-    resolved_base = None
-    for p in candidates:
-        if p and Path(p).exists() and (Path(p) / "config.json").exists():
-            resolved_base = p
-            break
+    # Resolve base model: explicit --base-model > MODEL_DIR env > config > HF hub id
+    resolved_base = (
+        base_model
+        or os.environ.get("MODEL_DIR")
+        or cfg.get("model_name_or_path")
+        or "Qwen/Qwen2.5-7B-Instruct"
+    )
 
     tok_path = resolved_base or str(checkpoint)
     tokenizer = AutoTokenizer.from_pretrained(tok_path, trust_remote_code=True)

@@ -62,7 +62,6 @@ runs/smoke_sft/
 # Keep the small pipeline orchestration scripts in runs/
 !runs/_pipeline.sh
 !runs/_resume.sh
-!runs/model_path.txt
 
 # ── Conda / pip envs ──────────────────────────────────────────────────────────
 .env
