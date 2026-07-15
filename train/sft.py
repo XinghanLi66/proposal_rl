@@ -96,19 +96,36 @@ def main():
     parquet_file = dataset_file.with_suffix(".parquet")
     if not parquet_file.exists() or parquet_file.stat().st_mtime < dataset_file.stat().st_mtime:
         import subprocess
+        import time as _time
         rank = int(os.environ.get("RANK", "0"))
         if rank == 0:
+            # Build to a temp path and rename atomically so other ranks never observe
+            # a partially written parquet.
+            tmp_parquet = parquet_file.with_suffix(".parquet.tmp")
             subprocess.run(
                 [
                     sys.executable, "train/make_parquet.py", "sft",
                     "--input", str(dataset_file),
-                    "--output", str(parquet_file),
+                    "--output", str(tmp_parquet),
                     "--config", args.config,
                 ] + (["--limit", str(sft["limit"])] if sft.get("limit") else []),
                 cwd=_REPO_ROOT, check=True,
             )
-        if torch.distributed.is_initialized():
-            torch.distributed.barrier()
+            os.replace(tmp_parquet, parquet_file)
+        else:
+            # torch.distributed is NOT initialized this early (verl initializes it later),
+            # so a dist barrier here would silently no-op and let ranks race ahead.
+            # Wait for rank 0's atomic rename instead.
+            deadline = _time.time() + 1800
+            while not (
+                parquet_file.exists()
+                and parquet_file.stat().st_mtime >= dataset_file.stat().st_mtime
+            ):
+                if _time.time() > deadline:
+                    raise RuntimeError(
+                        f"rank {rank}: timed out waiting for rank 0 to build {parquet_file}"
+                    )
+                _time.sleep(2)
 
     # Build verl SFT config by composing the referenced sub-configs manually.
     # sft_trainer_engine.yaml uses Hydra defaults (model, engine, optim, profiler)
