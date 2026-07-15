@@ -8,11 +8,11 @@
 # Core training stack
 torch==2.10.0
 transformers==5.5.0
-peft==0.13.2
+peft>=0.15          # verl-0.7 LoRA path needs LoraConfig(target_parameters); 0.13.x fails
 verl==0.7.1          # SFT (FSDP) + RL (GRPO/RLOO) engine
 vllm==0.18.0         # rollout generation backend for verl RL
 ray==2.55.1          # verl RL launcher
-accelerate==1.7.0    # runtime dependency of transformers training utilities
+accelerate>=1.10     # transformers-5 weight loader needs newer accelerate (1.14.0 verified); 1.7.0 fails at 32B load
 safetensors==0.7.0
 huggingface_hub==1.9.0
 omegaconf==2.3.0
@@ -33,3 +33,7 @@ PyYAML==6.0.3
 flask==3.1.2
 rich==14.3.3
 textual==8.2.5
+
+# Known-good runtime combo (verified on an independent cluster, 2026-07-15, 4-GPU FSDP LoRA):
+#   verl==0.7.1 + transformers==5.5.0 + peft>=0.15 + accelerate==1.14.0, with torchao REMOVED
+#   (peft's torchao dispatcher rejects torchao<0.16; bf16 training doesn't need torchao: pip uninstall -y torchao)

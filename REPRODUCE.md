@@ -20,6 +20,9 @@ cd proposal_rl
 conda create -n loongflow_ml python=3.11 -y
 conda activate loongflow_ml
 pip install -r requirements.txt
+# NOTE (verified on an independent 4-GPU cluster, 2026-07-15): the training path needs
+# peft>=0.15 and accelerate>=1.10 (1.14.0 verified) with transformers 5.5 + verl 0.7.1,
+# and torchao removed if present (pip uninstall -y torchao) — see requirements.txt notes.
 
 cp .env.example .env        # then set ANTHROPIC_API_KEY=sk-ant-...
 ```
