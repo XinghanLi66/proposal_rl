@@ -140,3 +140,25 @@ MLS_BENCH_ROOT=/path/to/MLS-Bench
 
 Without `MLS_BENCH_ROOT`, MLS-Bench tasks fail fast with a clear error; all
 other pipeline stages are unaffected.
+
+## Replication receipts (independent cluster, 2026-07-15)
+
+This branch was replicated end-to-end on an independent 4-GPU (aarch64 GB200) cluster the authors'
+training never used, cloning THIS branch over HTTPS:
+
+| Step | Result | Evidence |
+|---|---|---|
+| Clone + `py_compile` on fresh image | PASS | trial 1697055 |
+| SFT (7B LoRA r64, 1,024-row slice, 1 epoch, 4 GPUs) | PASS — loss 1.701 → 1.25 over 16 steps, checkpoint saved | trial 1699771 |
+| PPL-RL (GRPO, vLLM rollout) | Partially verified — verl+vLLM+Ray install/import on aarch64, RL parquet + PPL reward wiring OK, rollout starts; blocked by an image-level issue (Ray workers can't resolve `libcudart.so.12`) | trials 1699836→1700268 |
+
+Environment notes confirmed by the replication (already reflected in requirements.txt):
+`peft>=0.15`, `accelerate>=1.10` (1.14.0 verified) with `transformers==5.5.0` + `verl==0.7.1`;
+remove `torchao` if the base image ships an old one. For RL, ensure the CUDA runtime libs are on the
+default linker path for Ray-spawned workers (or set a Ray `runtime_env`); `sentence-transformers`
+is required by the reward module. Known cosmetic issue: verl's post-training FSDP→HF merge step can
+fail with a backend-enum `AttributeError` — the sharded checkpoint is intact and can be merged
+offline via `python -m verl.model_merger`.
+
+The multi-rank parquet race fixed in this branch (`train/sft.py`, atomic rename + poll) was
+discovered by this replication (trial 1699708).
