@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -36,8 +37,15 @@ from omegaconf import OmegaConf
 
 
 def _find_model(cfg: dict) -> str:
+    explicit_model = cfg.get("model_name_or_path", "")
+    if explicit_model:
+        p = Path(explicit_model)
+        if p.exists() and (p / "config.json").exists():
+            return str(p)
+        raise FileNotFoundError(
+            f"Configured model_name_or_path is invalid or missing config.json: {explicit_model}"
+        )
     candidates = [
-        cfg.get("model_name_or_path", ""),
         "/newcpfs/user/yuanqianhao/hf_models/Qwen/Qwen2.5-7B-Instruct",
         "/newcpfs/user/gaochaochen/huimu/CodePrMP/models/Qwen2.5-7B-Instruct",
     ]
@@ -45,6 +53,15 @@ def _find_model(cfg: dict) -> str:
         if p and Path(p).exists() and (Path(p) / "config.json").exists():
             return p
     raise FileNotFoundError("Base model not found. Set model_name_or_path in config.")
+
+
+def _wait_for_parquet(parquet_file: Path, dataset_file: Path, timeout_s: int = 1800) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if parquet_file.exists() and parquet_file.stat().st_mtime >= dataset_file.stat().st_mtime:
+            return
+        time.sleep(2)
+    raise TimeoutError(f"Timed out waiting for parquet rebuild: {parquet_file}")
 
 
 def _smoke_cfg(output_dir: str) -> dict:
@@ -111,6 +128,8 @@ def main():
                 ] + (["--limit", str(sft["limit"])] if sft.get("limit") else []),
                 cwd=_REPO_ROOT, check=True,
             )
+        else:
+            _wait_for_parquet(parquet_file, dataset_file)
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
 

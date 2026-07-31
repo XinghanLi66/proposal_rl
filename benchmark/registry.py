@@ -16,6 +16,7 @@ import socket
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 REGISTRY_FILENAME = "REGISTRY.jsonl"
@@ -98,13 +99,17 @@ def _extract_model_label(config) -> str:
         return config.api_model or "api"
     if config.checkpoint:
         p = Path(config.checkpoint)
-        for part in p.parts:
-            if part == "rl":
-                break
-        # Walk up to find rl/ then take its parent
+        # Base model (no rl/ subdirectory): use the directory name directly
+        if p.name in ("qwen25_7b_instruct_base", "qwen2.5-7b-instruct"):
+            return p.name
+        if p.parent.name in ("qwen25_7b_instruct_base", "qwen2.5-7b-instruct"):
+            return p.parent.name
+        # Fine-tuned checkpoint: walk up to find rl/ then take its parent exp dir
         for i, part in enumerate(p.parts):
             if part == "rl" and i > 0:
                 return p.parts[i - 1]
+        # Fallback: last meaningful path component
+        return p.name or p.parent.name
     return config.run_id
 
 
@@ -161,12 +166,12 @@ def backfill_registry(runs_dir: Path) -> int:
             if is_api:
                 label = api_model or "api"
             elif checkpoint:
-                parts = Path(checkpoint).parts
-                label = ""
-                for i, p in enumerate(parts):
-                    if p == "rl" and i > 0:
-                        label = parts[i - 1]
-                        break
+                label = _extract_model_label(SimpleNamespace(
+                    is_api=False,
+                    checkpoint=checkpoint,
+                    api_model=api_model,
+                    run_id=run_id,
+                ))
             else:
                 label = run_id
 
@@ -180,8 +185,11 @@ def backfill_registry(runs_dir: Path) -> int:
                 is_api=is_api,
                 api_model=api_model if is_api else None,
                 n_samples=d.get("n_samples", 0),
-                started_at=cfg_path.stat().st_mtime.__str__(),
+                started_at=datetime.fromtimestamp(
+                    cfg_path.stat().st_mtime, timezone.utc
+                ).isoformat(),
                 machine="(backfilled)",
+                strategy=d.get("strategy", ""),
             )
             path = _registry_path(runs_dir)
             with open(path, "a") as f:

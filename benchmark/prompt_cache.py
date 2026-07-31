@@ -46,6 +46,7 @@ ALL_STRATEGIES: list[str] = [
     "related_work",
     "with_research_question",
     "top_k_related_work",
+    "worker_only",
 ]
 
 _ARXIV_ROOT = _REPO.parent / "data" / "arxiv" / "papers"
@@ -68,6 +69,50 @@ TASK_RESEARCH_QUESTIONS: dict[str, str] = {
         "and what training dynamics (gradient norms, loss curvature, effective step size) "
         "explain its advantage over the naive constant-rate baseline?"
     ),
+    "mle_spooky_author": (
+        "Bag-of-words models and TF-IDF features capture lexical statistics well but miss "
+        "syntactic and stylometric signals that distinguish authors at the sentence level. "
+        "What text representation — whether character n-grams, contextualized embeddings, "
+        "stylometric features (function word distributions, punctuation patterns, sentence "
+        "length statistics), or a principled combination — best distinguishes the writing "
+        "styles of Edgar Allan Poe, HP Lovecraft, and Mary Shelley, and what classification "
+        "approach (linear model, gradient boosting, fine-tuned language model) yields the "
+        "lowest multi-class log loss on held-out sentences from these three authors?"
+    ),
+    "jigsaw-unintended-bias-in-toxicity-classification": (
+        "Toxicity classifiers can obtain high overall AUC while assigning inflated toxicity "
+        "scores to non-toxic comments that merely mention protected or frequently attacked "
+        "identity groups. What training recipe -- combining pretrained language models, "
+        "identity-aware sampling or loss weighting, auxiliary toxicity/subtype heads, and "
+        "calibration against subgroup/BPSN/BNSP AUCs -- can improve the official weighted "
+        "bias-aware AUC metric without sacrificing general toxicity detection on Civil "
+        "Comments?"
+    ),
+    "smartphone-decimeter-2022": (
+        "A standard weighted least-squares GNSS position is brittle on smartphone logs because "
+        "pseudorange, Doppler, carrier-phase/ADR, clock, and IMU signals contain dropouts, "
+        "multipath, device-specific biases, and route-level temporal structure. What offline "
+        "positioning pipeline -- including measurement filtering, per-signal weighting, "
+        "Doppler or TDCP velocity estimation, Kalman/factor-graph smoothing, and robust "
+        "outlier interpolation -- most reduces the mean of the 50th and 95th percentile "
+        "horizontal errors for each phone trajectory?"
+    ),
+    "petfinder-pawpularity-score": (
+        "Pet-photo Pawpularity is a noisy engagement target: image aesthetics, pet visibility, "
+        "composition metadata, and platform behavior all interact, while the test photos lack "
+        "ground-truth engagement. What regression recipe -- combining pretrained vision "
+        "backbones, metadata fusion or metadata distillation, robust target transforms, "
+        "cross-validation-aware ensembling, and calibrated clipping -- best lowers RMSE while "
+        "remaining stable under the competition's hidden test distribution?"
+    ),
+    "cassava-leaf-disease-classification": (
+        "Cassava leaf disease recognition requires fine-grained field-image classification "
+        "under class imbalance, background clutter, lighting variation, and visually similar "
+        "disease symptoms. What training recipe -- using strong pretrained CNN/Transformer "
+        "backbones, disease-aware augmentation, class-balanced or focal losses, test-time "
+        "augmentation, and lightweight ensembling -- most improves categorization accuracy "
+        "across the four disease classes and healthy leaves?"
+    ),
 }
 
 
@@ -79,13 +124,67 @@ def _fetch_paper_s2(arxiv_id: str) -> dict:
         resp = httpx.get(url, params={"fields": "title,year,abstract"}, timeout=15.0)
         resp.raise_for_status()
         data = resp.json()
-        return {
+        meta = {
             "title":    (data.get("title") or "").strip(),
             "abstract": (data.get("abstract") or "").strip(),
             "year":     data.get("year"),
         }
+        if meta["title"]:
+            return meta
+    except Exception:
+        pass
+    return _fetch_paper_arxiv(arxiv_id)
+
+
+def _fetch_paper_arxiv(arxiv_id: str) -> dict:
+    """Fetch paper metadata from the arXiv export API as a fallback for S2 429s."""
+    import httpx
+    import re
+    import xml.etree.ElementTree as ET
+
+    base_id = arxiv_id.split("v", 1)[0]
+    try:
+        resp = httpx.get(
+            "https://export.arxiv.org/api/query",
+            params={"id_list": base_id},
+            timeout=20.0,
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        entry = root.find("atom:entry", ns)
+        if entry is None:
+            return {}
+        title = " ".join((entry.findtext("atom:title", default="", namespaces=ns) or "").split())
+        abstract = " ".join((entry.findtext("atom:summary", default="", namespaces=ns) or "").split())
+        published = entry.findtext("atom:published", default="", namespaces=ns) or ""
+        year_match = re.match(r"^(\d{4})", published)
+        return {
+            "title": title,
+            "abstract": abstract,
+            "year": int(year_match.group(1)) if year_match else None,
+        }
     except Exception:
         return {}
+
+
+def _load_frontline_metadata(task_name: str) -> dict[str, dict]:
+    """Load curated metadata for task frontline papers, if a sidecar exists."""
+    for group in ("mle_tasks", "mls_tasks"):
+        p = _REPO / "benchmark" / "tasks" / group / task_name / "frontline_metadata.json"
+        if not p.exists():
+            continue
+        try:
+            rows = json.loads(p.read_text())
+        except Exception:
+            return {}
+        out: dict[str, dict] = {}
+        for row in rows:
+            aid = row.get("arxiv_id")
+            if aid:
+                out[aid] = row
+        return out
+    return {}
 
 
 # ── Cache I/O ─────────────────────────────────────────────────────────────────
@@ -161,10 +260,12 @@ def _fetch_combined_refs(task, arxiv_root: Path) -> tuple[list[dict], list[str]]
     frontline_entries: list[dict] = []
     union_refs: dict[str, dict] = {}  # arxiv_id → ref dict
 
+    curated_meta = _load_frontline_metadata(task.name)
+
     for arxiv_id in frontline_ids:
         # Load metadata: local arxiv store first, S2 API as fallback
-        meta: dict = {}
-        meta_path = _find_metadata_in_store(arxiv_id, arxiv_root)
+        meta: dict = dict(curated_meta.get(arxiv_id, {}))
+        meta_path = _find_metadata_in_store(arxiv_id, arxiv_root) if not meta.get("title") else None
         if meta_path:
             try:
                 meta = json.loads(meta_path.read_text())
@@ -266,6 +367,20 @@ def build_prompt(task_name: str, strategy: str, runs_dir: Path) -> dict:
     from train.prompt_builder import get_builder
 
     task = get_task(task_name)
+
+    # worker_only: no proposal model, no refs — sentinel entry so pipeline can
+    # skip generation and use the dedicated worker_only_*_prompt.txt templates.
+    if strategy == "worker_only":
+        return {
+            "task_name":     task_name,
+            "strategy":      "worker_only",
+            "system":        "",
+            "prompt":        "",
+            "n_refs":        0,
+            "n_frontlines":  0,
+            "frontline_ids": [],
+            "built_at":      datetime.now(timezone.utc).isoformat(),
+        }
 
     # with_research_question for benchmark tasks: reuse full_refs ref block +
     # inject pre-written question. No LLM call, no WithResearchQuestionBuilder.

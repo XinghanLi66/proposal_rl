@@ -62,6 +62,8 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--dry-run", action="store_true",
                         help="Build prompts and print; do not run workers")
+    parser.add_argument("--generate-only", action="store_true",
+                        help="Generate proposal.txt and worker_prompt.txt, then stop before worker execution")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -94,6 +96,7 @@ def main() -> None:
         subtask=args.subtask,
         machine=args.machine,
         temperature=args.temperature,
+        generate_only=args.generate_only,
     )
 
     if args.dry_run:
@@ -104,6 +107,13 @@ def main() -> None:
     pipeline = BenchmarkPipeline(config, task, run_dir)
     pipeline.start()
     pipeline.wait()
+
+    if args.generate_only:
+        n_ready = sum(1 for s in pipeline.samples if s.step.value == "generated")
+        n_err = sum(1 for s in pipeline.samples if s.step.value == "error")
+        print(f"Generated worker prompts: {n_ready}/{len(pipeline.samples)} ready, {n_err} errors")
+        print(f"Run dir: {run_dir}")
+        return
 
     summary = compute_summary(pipeline.samples, task)
     print(f"\n{'='*60}")

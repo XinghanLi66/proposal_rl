@@ -369,22 +369,30 @@ def load_model_and_tokenizer(checkpoint: Path, base_model: str | None, cfg: dict
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    try:
-        if resolved_base is None:
-            raise ValueError("no base model path")
-        print(f"Loading base: {resolved_base}")
-        base = AutoModelForCausalLM.from_pretrained(
-            resolved_base, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
-        )
-        print(f"Loading LoRA adapter: {checkpoint}")
-        model = PeftModel.from_pretrained(base, str(checkpoint)).merge_and_unload()
-        print("Loaded as LoRA checkpoint (merged)")
-    except Exception as e:
-        print(f"LoRA load failed ({e}), trying full model...")
+    is_lora = (checkpoint / "adapter_config.json").exists()
+    if not is_lora:
+        print(f"Loading full model checkpoint: {checkpoint}")
         model = AutoModelForCausalLM.from_pretrained(
             str(checkpoint), torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
         )
         print("Loaded as full model checkpoint")
+    else:
+        try:
+            if resolved_base is None:
+                raise ValueError("no base model path")
+            print(f"Loading base: {resolved_base}")
+            base = AutoModelForCausalLM.from_pretrained(
+                resolved_base, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
+            )
+            print(f"Loading LoRA adapter: {checkpoint}")
+            model = PeftModel.from_pretrained(base, str(checkpoint)).merge_and_unload()
+            print("Loaded as LoRA checkpoint (merged)")
+        except Exception as e:
+            print(f"LoRA load failed ({e}), trying full model...")
+            model = AutoModelForCausalLM.from_pretrained(
+                str(checkpoint), torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
+            )
+            print("Loaded as full model checkpoint")
 
     model.eval()
     return model, tokenizer, device

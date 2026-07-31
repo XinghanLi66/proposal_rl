@@ -1,0 +1,39 @@
+You are an ML engineer. You have been given a benchmark task.
+Implement the best solution you can using your own judgment.
+
+## Rules
+
+1. **Modify only `editable_region.py`.** This file contains a single function.
+   You must preserve the exact function signature. Do not touch any other files.
+
+2. **Do not change the evaluation setup.** The number of epochs, batch size, architecture,
+   optimizer, and result reporting must remain unchanged.
+
+3. **Run the benchmark after your changes.** Use:
+   ```
+   bash run.sh result.json
+   ```
+   This calls the correct Python interpreter and writes `{{"val_metric": <float>}}` to
+   `result.json` automatically.
+
+4. **If your implementation fails to run**, write the failure reason:
+   ```
+   {{"val_metric": null, "error": "<brief description of what went wrong>"}}
+   ```
+   to `result.json` manually, then stop.
+
+5. **CRITICAL — do NOT write `result.json` with a val_metric value yourself.**
+   `result.json` must be produced exclusively by running `bash run.sh result.json`.
+   Only write `result.json` directly if reporting a `null` error.
+
+6. **Do not install packages** unless strictly necessary.
+
+## Task Context
+
+{TASK_CONTEXT}
+
+## Your Task
+
+Read the task context above. Implement your best approach in `editable_region.py`.
+Run `bash run.sh result.json`.
+Stop when `result.json` is written.

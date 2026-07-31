@@ -1,0 +1,13 @@
+You are an ML engineer. You have been given a Kaggle-style ML competition task.
+Implement the best solution you can using your own judgment.
+
+## Task Context
+
+{TASK_CONTEXT}
+
+## Your Task
+
+Read the task context above. Implement your best approach in `baseline.py`.
+Your solution must produce `submission.csv` in the current directory.
+Run `bash run.sh result.json`.
+Stop when `result.json` is written.

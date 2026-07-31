@@ -185,7 +185,9 @@ class DlLrScheduleTask(MLSBenchTask):
 
     @property
     def pass_threshold(self) -> float:
-        return 0.30
+        # Worker-only sandboxed ceiling (v2, 2026-06-03): best=93.18% (sample_12).
+        # Threshold = ceiling + 0.01pp so worker passes 0/20 by definition.
+        return 0.48  # 92.71 + 0.48 = 93.19%
 
 
 # ── Concrete task: dl-activation-function ────────────────────────────────────
@@ -196,7 +198,7 @@ class DlActivationFunctionTask(MLSBenchTask):
 
     Editable region: CustomActivation(nn.Module) with forward(x) method.
     Reference baseline: GELU (locally replicated: 92.97% on resnet20-cifar10, seed=42).
-    Pass threshold: +0.30pp over GELU → ≥ 93.27%.
+    Pass threshold: +0.37pp over GELU → ≥ 93.34% (worker-only ceiling 2026-06-03).
     Primary evaluation: ResNet-20 on CIFAR-10, 200 epochs.
     """
 
@@ -232,10 +234,9 @@ class DlActivationFunctionTask(MLSBenchTask):
 
     @property
     def pass_threshold(self) -> float:
-        # Published activations locally: GELU 92.84–92.97% (2 runs), SiLU 92.50%, Mish 92.65%.
-        # +0.30pp sits 0.30pp above our local GELU max and 0.16pp above MLS-Bench leaderboard GELU
-        # (93.11%) — no published activation function should pass.
-        return 0.30
+        # Worker-only sandboxed ceiling (2026-06-03): best=93.34% (sample_07, Swish/SiLU variant).
+        # Threshold = ceiling + 0.01pp so worker passes 0/20 by definition.
+        return 0.38  # 92.97 + 0.38 = 93.35%
 
 
 # ── Concrete task: cv-data-augmentation ──────────────────────────────────────
@@ -246,7 +247,7 @@ class CvDataAugmentationTask(MLSBenchTask):
 
     Editable region: build_train_transform(config) → transforms.Compose
     Reference baseline: Cutout (locally replicated: 93.67% on resnet20-cifar10, seed=42).
-    Pass threshold: +0.20pp over Cutout → ≥ 93.87%.
+    Pass threshold: +0.08pp over Cutout → ≥ 93.75% (worker-only ceiling 2026-06-03).
     Primary evaluation: ResNet-20 on CIFAR-10, 200 epochs.
 
     Local replication of all published baselines (H800, seed=42):
@@ -254,6 +255,7 @@ class CvDataAugmentationTask(MLSBenchTask):
       cutout:        93.67%  ← reference
       trivialaugment: 93.57%
       randaugment:   93.20%
+    Worker-only ceiling (sandboxed, 2026-06-03): 93.75% (RandAugment+RandomErasing).
     """
 
     name = "cv_data_augmentation"
@@ -287,6 +289,6 @@ class CvDataAugmentationTask(MLSBenchTask):
 
     @property
     def pass_threshold(self) -> float:
-        # Cutout (best published, local) = 93.67%; +0.20pp ensures no published method passes:
-        #   cutout 93.67%, trivialaugment 93.57%, randaugment 93.20% — all below 93.87%.
-        return 0.20
+        # Worker-only sandboxed ceiling (2026-06-03): best=93.75% (sample_15, RandAugment+Erasing).
+        # Threshold = ceiling + 0.01pp so worker passes 0/20 by definition.
+        return 0.09  # 93.67 + 0.09 = 93.76%

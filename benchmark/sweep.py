@@ -59,9 +59,10 @@ _ALL_SLOTS: list[tuple[str, str]] = [
 @dataclass(frozen=True)
 class RunSpec:
     label: str       # display name from CHECKPOINT_REGISTRY
-    checkpoint: str  # absolute path to rl/final
+    checkpoint: str  # absolute path to rl/final, or model ID when is_api=True
     strategy: str    # prompt strategy (one of ALL_STRATEGIES)
     subtask: str     # e.g. "resnet20-cifar10"
+    is_api: bool = False   # True → use Claude API (checkpoint = model ID)
     # machine/gpu are no longer fixed per run — dynamically assigned by SlotPool
     # kept here only for the dry-run display table
     machine: str = ""
@@ -125,11 +126,13 @@ def _latest_usable_per_exp(
     latest: dict[str, tuple[str, str, str]] = {}
     for entry in entries:
         _, rel_path, _ = entry
+        exp = _exp_id(entry)
+        if not re.fullmatch(r"exp\d{2}", exp):
+            continue
         ckpt_path = exps_root / rel_path
         if not _checkpoint_usable(ckpt_path):
             print(f"  [skip] {_exp_id(entry)} candidate has no usable final: {ckpt_path}", flush=True)
             continue
-        exp = _exp_id(entry)
         prev = latest.get(exp)
         if prev is None or (_timestamp_key(entry), rel_path) > (_timestamp_key(prev), prev[1]):
             latest[exp] = entry
@@ -176,8 +179,11 @@ def _run_one(spec: RunSpec, runs_dir: Path, n_samples: int,
              run_sem: threading.Semaphore,
              slot_pool: SlotPool,
              temperature: float,
+             generate_only: bool,
              gen_gpu: str = "0",
-             gen_machine: str = "") -> None:
+             gen_machine: str = "",
+             worker_timeout: int = 7200,
+             max_turns: int = 30) -> None:
     """Launch one (checkpoint × strategy) pipeline run.
 
     run_sem limits concurrent pipelines (generation phase); workers acquire
@@ -199,11 +205,15 @@ def _run_one(spec: RunSpec, runs_dir: Path, n_samples: int,
             run_id=run_id,
             gpu_device=gen_gpu,    # used for generation; slot_pool overrides for workers
             max_workers=1,         # ignored when slot_pool is active
-            is_api=False,
+            is_api=spec.is_api,
+            api_model=spec.checkpoint if spec.is_api else "claude-opus-4-6",
             run_dir=str(run_dir),
             subtask=spec.subtask,
             machine=gen_machine,   # used for generation; slot_pool overrides for workers
             temperature=temperature,
+            generate_only=generate_only,
+            worker_timeout=worker_timeout,
+            max_turns=max_turns,
         )
         pipeline = BenchmarkPipeline(cfg, task, run_dir, slot_pool=slot_pool)
         with lock:
@@ -223,6 +233,7 @@ def _progress_loop(results: dict, lock: threading.Lock,
             n_pass = 0
             n_fail = 0
             n_err = 0
+            n_generated = 0
             for v in results.values():
                 if v["status"] != "done":
                     continue
@@ -232,12 +243,15 @@ def _progress_loop(results: dict, lock: threading.Lock,
                             n_pass += 1
                         else:
                             n_fail += 1
+                    elif s.step == PipelineStep.GENERATED:
+                        n_generated += 1
                     elif s.step == PipelineStep.ERROR:
                         n_err += 1
         print(
             f"\r[{time.strftime('%H:%M:%S')}]  "
             f"runs: {n_done}/{total} done, {n_running} active  |  "
-            f"samples: {n_pass} pass  {n_fail} fail  {n_err} error   ",
+            f"samples: {n_pass} pass  {n_fail} fail  "
+            f"{n_generated} prompt-only  {n_err} error   ",
             end="", flush=True,
         )
         stop.wait(timeout=15)
@@ -249,8 +263,11 @@ def run_sweep(specs: list[RunSpec], runs_dir: Path,
               task_name: str = "dl_lr_schedule",
               slot_pool: SlotPool | None = None,
               temperature: float = 0.7,
+              generate_only: bool = False,
               gen_gpu: str = "0",
-              gen_machine: str = "") -> dict:
+              gen_machine: str = "",
+              worker_timeout: int = 7200,
+              max_turns: int = 30) -> dict:
     """
     Run all specs concurrently, sharing a single slot_pool for worker GPU assignment.
 
@@ -272,7 +289,8 @@ def run_sweep(specs: list[RunSpec], runs_dir: Path,
         t = threading.Thread(
             target=_run_one,
             args=(spec, runs_dir, n_samples, task_name, results, lock,
-                  run_sem, slot_pool, temperature, gen_gpu, gen_machine),
+                  run_sem, slot_pool, temperature, generate_only, gen_gpu, gen_machine,
+                  worker_timeout, max_turns),
             daemon=True,
         )
         t.start()
@@ -317,12 +335,15 @@ def _print_summary(results: dict[RunSpec, dict], strategies: list[str]) -> None:
             pipeline = info["pipeline"]
             samples = pipeline.samples
             done = [s for s in samples if s.step == PipelineStep.DONE]
+            generated = [s for s in samples if s.step == PipelineStep.GENERATED]
             errs = [s for s in samples if s.step == PipelineStep.ERROR]
             passed = [s for s in done if s.passed]
             if done:
                 mean_d = sum(s.improvement for s in done if s.improvement is not None) / len(done)
                 sign = "+" if mean_d >= 0 else ""
                 cell = f"{len(passed)}/{len(done)} ({sign}{mean_d:.2f}%)"
+            elif generated:
+                cell = f"{len(generated)}/{len(samples)} prompts"
             else:
                 cell = f"0/0 ({len(errs)} err)"
             row += f"{cell:<{col_w+2}}"
@@ -332,9 +353,6 @@ def _print_summary(results: dict[RunSpec, dict], strategies: list[str]) -> None:
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    all_subtasks = SUBTASKS.get("dl_lr_schedule", [])
-    default_subtask = all_subtasks[0] if all_subtasks else "resnet20-cifar10"
-
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -347,8 +365,8 @@ def main() -> None:
         help="Comma-separated strategy names or 'all'",
     )
     parser.add_argument(
-        "--subtask", default=default_subtask,
-        help=f"Single subtask to use for all runs (default: {default_subtask})",
+        "--subtask", default=None,
+        help="Single subtask to use for all runs (default: first task subtask, or empty for MLE tasks)",
     )
     parser.add_argument("--n-samples", type=int, default=20)
     parser.add_argument("--latest-only", action="store_true",
@@ -385,7 +403,28 @@ def main() -> None:
                         help="Fallback generation machine when no slot pool is used (default: local).")
     parser.add_argument("--dry-run", action="store_true",
                         help="Print run table and exit without launching")
+    parser.add_argument("--generate-only", action="store_true",
+                        help="Generate proposal.txt and worker_prompt.txt, then stop before worker execution")
+    parser.add_argument("--worker-timeout", type=int, default=7200,
+                        help="Seconds before killing a worker process (default: 7200). "
+                             "Increase for long-running tasks (e.g. 14400 for Jigsaw).")
+    parser.add_argument("--max-turns", type=int, default=30,
+                        help="--max-turns passed to Claude Code CLI (default: 30).")
+    parser.add_argument("--api-model", default="",
+                        help="Use Claude API instead of a local checkpoint "
+                             "(e.g. 'claude-opus-4-6'). When set, --checkpoints is "
+                             "ignored and a single API run spec is built per strategy.")
     args = parser.parse_args()
+
+    all_subtasks = SUBTASKS.get(args.task, [])
+    if args.subtask is None:
+        args.subtask = all_subtasks[0] if all_subtasks else ""
+    elif all_subtasks and args.subtask not in all_subtasks:
+        print(f"Unknown subtask {args.subtask!r}  Available: {all_subtasks}")
+        sys.exit(1)
+    elif not all_subtasks and args.subtask:
+        print(f"Task {args.task!r} has no subtasks; omit --subtask.")
+        sys.exit(1)
 
     runs_dir = Path(args.runs_dir) if args.runs_dir else _REPO / "runs"
     exps_root = runs_dir / "exps"
@@ -422,12 +461,16 @@ def main() -> None:
             print(f"Unknown strategies: {unknown}  Available: {ALL_STRATEGIES}")
             sys.exit(1)
 
-    # Validate subtask
-    if args.subtask not in all_subtasks:
-        print(f"Unknown subtask {args.subtask!r}  Available: {all_subtasks}")
-        sys.exit(1)
-
-    specs = _build_specs(selected_ckpts, selected_strategies, args.subtask, exps_root)
+    if args.api_model:
+        # API mode: one spec per strategy, no local checkpoint needed
+        api_label = args.api_model.replace("-", "_")
+        specs = [
+            RunSpec(label=api_label, checkpoint=args.api_model,
+                    strategy=s, subtask=args.subtask, is_api=True)
+            for s in selected_strategies
+        ]
+    else:
+        specs = _build_specs(selected_ckpts, selected_strategies, args.subtask, exps_root)
     if not specs:
         print("No valid runs to launch.")
         sys.exit(1)
@@ -451,12 +494,16 @@ def main() -> None:
         slot_desc = f"{slot_pool.total} slots ({len(machines)} machines × {len(gpus)} GPUs)"
 
     n_total_samples = len(specs) * args.n_samples
-    print(f"Sweep: {len(selected_ckpts)} checkpoints × {len(selected_strategies)} strategies "
+    n_ckpts_display = 1 if args.api_model else len(selected_ckpts)
+    print(f"Sweep: {n_ckpts_display} checkpoints × {len(selected_strategies)} strategies "
           f"= {len(specs)} runs × {args.n_samples} samples = {n_total_samples} total  "
           f"[subtask: {args.subtask}]")
     print(f"Slot pool: {slot_desc}  log → {slot_log}")
     print("Generation: shared slot pool (generation releases a slot before worker eval)")
+    if args.generate_only:
+        print("Mode: generate-only (worker/eval stage disabled)")
     print(f"Temperature: {args.temperature}")
+    print(f"Worker timeout: {args.worker_timeout}s  Max turns: {args.max_turns}")
     print(f"Max parallel pipelines: {args.max_parallel}  "
           f"(workers dynamically assigned from pool)")
     print()
@@ -474,7 +521,10 @@ def main() -> None:
     results = run_sweep(specs, runs_dir, args.n_samples, args.max_parallel,
                         args.task, slot_pool=slot_pool,
                         temperature=args.temperature,
-                        gen_gpu=args.gen_gpu, gen_machine=args.gen_machine)
+                        generate_only=args.generate_only,
+                        gen_gpu=args.gen_gpu, gen_machine=args.gen_machine,
+                        worker_timeout=args.worker_timeout,
+                        max_turns=args.max_turns)
     _print_summary(results, selected_strategies)
     print("\nDone. Run dashboard_tui.py to view results.")
 

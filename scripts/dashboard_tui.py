@@ -21,6 +21,7 @@ Keyboard (matrix):
 Keyboard (detail screen):
   Esc          Back to dashboard
   ↑ / ↓        Previous / next sample
+  c            Copy current panel to clipboard
   1–9          Switch content sub-panel
                1:Prompt  2:Proposal  3:Worker Input  4:Worker Log
                5:Eval Log  6:Result
@@ -32,8 +33,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
 import threading
+import subprocess
 from pathlib import Path
 from typing import ClassVar
 
@@ -71,15 +75,50 @@ STRATEGY_COLS = ALL_STRATEGIES  # e.g. ["top_k_refs", "with_research_question", 
 
 # Per-subtask baseline metrics for the result panel.
 BASELINES: dict[tuple[str, str], tuple[float, float]] = {
-    ("dl_lr_schedule", "resnet20-cifar10"):   (92.71, 0.30),
-    ("dl_lr_schedule", "resnet56-cifar100"):  (72.43, 0.30),
-    ("dl_lr_schedule", "mobilenetv2-fmnist"): (94.83, 0.30),
+    ("dl_lr_schedule",        "resnet20-cifar10"):  (92.71, 0.30),
+    ("dl_lr_schedule",        "resnet56-cifar100"): (72.43, 0.30),
+    ("dl_lr_schedule",        "mobilenetv2-fmnist"): (94.83, 0.30),
+    ("dl_activation_function", "resnet20-cifar10"): (92.97, 0.30),
+    ("cv_data_augmentation",   "resnet20-cifar10"): (93.67, 0.20),
 }
+
+# Ordered list of task names for dashboard tabs (MLS tasks first, then MLE tasks).
+ALL_TASKS = [
+    "dl_lr_schedule",
+    "dl_activation_function",
+    "cv_data_augmentation",
+    "jigsaw-unintended-bias-in-toxicity-classification",
+    "smartphone-decimeter-2022",
+    "petfinder-pawpularity-score",
+    "cassava-leaf-disease-classification",
+    "mle_spooky_author",
+]
+
+# Strategies available per task.  `combined_refs` is an internal prompt-cache
+# input, not a user-facing proposal strategy.
+_MLE_TASKS = {
+    "jigsaw-unintended-bias-in-toxicity-classification",
+    "smartphone-decimeter-2022",
+    "petfinder-pawpularity-score",
+    "cassava-leaf-disease-classification",
+    "mle_spooky_author",
+}
+_MLE_STRATEGIES = ALL_STRATEGIES
+
+
+def _task_strategies(task: str) -> list[str]:
+    """Return the strategy list relevant for a given task."""
+    return _MLE_STRATEGIES if task in _MLE_TASKS else ALL_STRATEGIES
+
+# Minimum number of samples a run must have to appear in the dashboard.
+# Drops 1-sample orphans from killed sweeps, except intentional generate-only previews.
+_MIN_SAMPLES = 5
 
 STEP_ICONS = {
     PipelineStep.PENDING:         ("○", "dim"),
     PipelineStep.BUILDING_PROMPT: ("⏳", "yellow"),
     PipelineStep.GENERATING:      ("⏳", "yellow"),
+    PipelineStep.GENERATED:       ("✓", "green"),
     PipelineStep.RUNNING_WORKER:  ("⏳", "cyan"),
     PipelineStep.RUNNING_EVAL:    ("⏳", "cyan"),
     PipelineStep.DONE:            ("✅", "green"),
@@ -89,6 +128,7 @@ STEP_ICONS = {
 PIPELINE_STEPS = [
     (PipelineStep.BUILDING_PROMPT, "Build prompt"),
     (PipelineStep.GENERATING,      "Generate proposal"),
+    (PipelineStep.GENERATED,       "Worker prompt ready"),
     (PipelineStep.RUNNING_WORKER,  "Worker (implement)"),
     (PipelineStep.RUNNING_EVAL,    "MLS eval"),
     (PipelineStep.DONE,            "Done"),
@@ -105,6 +145,8 @@ SUB_PANELS = [
     ("worker_steps",  "8:Worker Steps"),
     ("final_code",    "9:Final Code"),
 ]
+
+PREVIEW_SUB_PANEL_KEYS = {"prompt", "proposal", "worker_input", "abstract"}
 
 
 # ── Strategy inference (for old registry entries without strategy field) ──────
@@ -142,6 +184,29 @@ def _load_samples(run_dir: Path) -> list[SampleState]:
     return samples
 
 
+def _is_prompt_only_run(run_dir: Path, samples: list[SampleState]) -> bool:
+    """Return True for intentional one-sample proposal/worker-prompt preview runs."""
+    if any(s.step == PipelineStep.GENERATED for s in samples):
+        return True
+    cfg = run_dir / "config.json"
+    if not cfg.exists():
+        return False
+    try:
+        return bool(json.loads(cfg.read_text()).get("generate_only"))
+    except Exception:
+        return False
+
+
+def _is_generate_only_run(run_dir: Path) -> bool:
+    cfg = run_dir / "config.json"
+    if not cfg.exists():
+        return False
+    try:
+        return bool(json.loads(cfg.read_text()).get("generate_only"))
+    except Exception:
+        return False
+
+
 def _sample_label(s: SampleState) -> str:
     icon, _ = STEP_ICONS[s.step]
     idx = f"{s.index + 1:02d}"
@@ -150,6 +215,8 @@ def _sample_label(s: SampleState) -> str:
         return f"{idx} {icon} {sign}{s.improvement:.2f}%"
     if s.step == PipelineStep.ERROR:
         return f"{idx} {icon} error"
+    if s.step == PipelineStep.GENERATED:
+        return f"{idx} {icon} prompt ready"
     if s.step == PipelineStep.PENDING:
         return f"{idx} {icon} pending"
     return f"{idx} {icon} {s.step.label()}"
@@ -168,6 +235,54 @@ def _read_file_tail(path: Path, max_chars: int = 20000) -> str:
         return f"(read error: {_markup_escape(str(exc))})"
 
 
+def _read_file_raw(path: Path) -> str:
+    if not path.exists():
+        return ""
+    try:
+        return path.read_text(errors="replace")
+    except Exception as exc:
+        return f"(read error: {exc})"
+
+
+def _copy_to_clipboard(text: str) -> str:
+    if not text:
+        raise RuntimeError("nothing to copy")
+
+    commands = [
+        (("pbcopy",), "pbcopy", None),
+        (("wl-copy",), "wl-copy", "WAYLAND_DISPLAY"),
+        (("xclip", "-selection", "clipboard"), "xclip", "DISPLAY"),
+        (("xsel", "--clipboard", "--input"), "xsel", "DISPLAY"),
+    ]
+    last_error: Exception | None = None
+    for cmd, label, required_env in commands:
+        if required_env and not os.environ.get(required_env):
+            continue
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            subprocess.run(cmd, input=text, text=True, check=True, timeout=8)
+            return label
+        except Exception as exc:
+            last_error = exc
+
+    if shutil.which("tmux"):
+        tmux_commands = [
+            (("tmux", "load-buffer", "-w", "-"), "tmux clipboard"),
+            (("tmux", "load-buffer", "-"), "tmux buffer"),
+        ]
+        for cmd, label in tmux_commands:
+            try:
+                subprocess.run(cmd, input=text, text=True, check=True, timeout=8)
+                return label
+            except Exception as exc:
+                last_error = exc
+
+    if last_error:
+        raise RuntimeError(f"clipboard command failed: {last_error}")
+    raise RuntimeError("no clipboard tool found")
+
+
 def _step_markup(current: PipelineStep) -> str:
     step_order = [p for p, _ in PIPELINE_STEPS]
     try:
@@ -178,6 +293,8 @@ def _step_markup(current: PipelineStep) -> str:
     for j, (step, label) in enumerate(PIPELINE_STEPS):
         if current == PipelineStep.ERROR and j <= current_idx:
             icon, color = "✗", "red"
+        elif current == PipelineStep.GENERATED and j <= current_idx:
+            icon, color = "✓", "green"
         elif j < current_idx or current == PipelineStep.DONE:
             icon, color = "✅", "green"
         elif j == current_idx:
@@ -204,6 +321,30 @@ def _extract_abstract(proposal_path: Path) -> str:
         text = re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.DOTALL).strip()
         return _markup_escape(text) or "(empty proposal)"
     return "\n".join(out)
+
+
+def _extract_abstract_raw(proposal_path: Path) -> str:
+    import re
+    if not proposal_path.exists():
+        return ""
+    text = proposal_path.read_text(errors="replace")
+    out = []
+    for tag in ("title", "problem", "approach", "novelty", "experiment"):
+        m = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
+        if m:
+            out.append(f"<{tag}>\n{m.group(1).strip()}\n</{tag}>")
+    if not out:
+        return re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.DOTALL).strip()
+    return "\n\n".join(out)
+
+
+def _strip_markup(text: str) -> str:
+    import re
+    tags = (
+        "bold|dim|italic|reverse|strike|underline|blink|red|green|yellow|"
+        "blue|cyan|magenta|white|black|primary|accent"
+    )
+    return re.sub(rf"(?<!\\)\[/?(?:{tags})[^\]]*\]", "", text).replace("\\[", "[")
 
 
 def _extract_worker_steps(worker_log_path: Path) -> str:
@@ -263,6 +404,14 @@ def _extract_final_code(sample_dir: Path) -> str:
     return "(editable_region.py not yet written)"
 
 
+def _extract_final_code_raw(sample_dir: Path) -> str:
+    for path in (sample_dir / "editable_region.py",
+                 sample_dir / "workspace" / "editable_region.py"):
+        if path.exists():
+            return path.read_text(errors="replace")
+    return ""
+
+
 def _format_result(sample_dir: Path, state: SampleState,
                    baseline: float, pass_threshold: float) -> str:
     if state.step == PipelineStep.PENDING:
@@ -303,16 +452,26 @@ def _cell_summary(samples: list[SampleState]) -> str:
         return "—"
     total = len(samples)
     done = [s for s in samples if s.step == PipelineStep.DONE]
+    generated = [s for s in samples if s.step == PipelineStep.GENERATED]
     errors = [s for s in samples if s.step == PipelineStep.ERROR]
     running = [s for s in samples
-               if s.step not in (PipelineStep.DONE, PipelineStep.ERROR, PipelineStep.PENDING)]
+               if s.step not in (
+                   PipelineStep.GENERATED,
+                   PipelineStep.DONE,
+                   PipelineStep.ERROR,
+                   PipelineStep.PENDING,
+               )]
     passed = [s for s in done if s.passed]
-    n_fin = len(done) + len(errors)
+    n_fin = len(generated) + len(done) + len(errors)
 
     if n_fin == 0:
         if running:
             return f"⏳ {len(running)}/{total}"
         return "○ pending"
+
+    if generated and not done:
+        suffix = f"  {len(errors)} err" if errors else ""
+        return f"✓ {len(generated)}/{total} prompts{suffix}"
 
     imps = [s.improvement for s in done if s.improvement is not None]
     mean = sum(imps) / len(imps) if imps else 0.0
@@ -325,8 +484,9 @@ def _cell_summary(samples: list[SampleState]) -> str:
 
 class PromptBuilt(Message):
     """Posted when a strategy prompt has been built (or failed)."""
-    def __init__(self, strategy: str, entry: dict | None) -> None:
+    def __init__(self, task: str, strategy: str, entry: dict | None) -> None:
         super().__init__()
+        self.task = task
         self.strategy = strategy
         self.entry = entry
 
@@ -354,12 +514,14 @@ class DetailScreen(Screen):
     }
     .sub-btn { min-width: 15; margin-right: 1; }
     .sub-btn.active { background: $primary; }
+    .copy-btn { min-width: 9; margin-right: 1; }
     #detail-scroll { height: 1fr; }
     #detail-content { padding: 1 2; }
     """
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "app.pop_screen", "Back"),
+        Binding("c", "copy_panel", "Copy"),
         Binding("1", "sub('prompt')",        show=False),
         Binding("2", "sub('proposal')",      show=False),
         Binding("3", "sub('worker_input')",  show=False),
@@ -380,7 +542,12 @@ class DetailScreen(Screen):
         self._task_name = task_name
         self._samples: list[SampleState] = []
         self._sel = 0
-        self._panel = "worker_log"
+        self._generate_only = _is_generate_only_run(run_dir)
+        self._panels = [
+            (key, label) for key, label in SUB_PANELS
+            if (not self._generate_only or key in PREVIEW_SUB_PANEL_KEYS)
+        ]
+        self._panel = "prompt" if self._generate_only else "worker_log"
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -393,7 +560,8 @@ class DetailScreen(Screen):
                 with Vertical(id="detail-steps"):
                     yield Static("", id="detail-steps-content")
                 with Horizontal(id="detail-sub-bar"):
-                    for key, label in SUB_PANELS:
+                    yield Button("Copy", id="dcopy", classes="copy-btn")
+                    for key, label in self._panels:
                         cls = "sub-btn active" if key == self._panel else "sub-btn"
                         yield Button(label, id=f"dsub-{key}", classes=cls)
                 with VerticalScroll(id="detail-scroll"):
@@ -405,7 +573,7 @@ class DetailScreen(Screen):
         self._timer = self.set_interval(2.0, self._refresh)
         try:
             self.query_one("#ctx-bar", Static).update(
-                f"{self._model_label}  ×  {self._subtask}"
+                f"{self._task_name}  ×  {self._model_label}  ×  {self._subtask or '(no subtask)'}"
             )
         except NoMatches:
             pass
@@ -450,10 +618,14 @@ class DetailScreen(Screen):
         bid = event.button.id or ""
         if bid.startswith("dsub-"):
             self.action_sub(bid[5:])
+        elif bid == "dcopy":
+            self.action_copy_panel()
 
     def action_sub(self, key: str) -> None:
+        if key not in {k for k, _ in self._panels}:
+            return
         self._panel = key
-        for k, _ in SUB_PANELS:
+        for k, _ in self._panels:
             try:
                 btn = self.query_one(f"#dsub-{k}", Button)
                 if k == key:
@@ -463,6 +635,24 @@ class DetailScreen(Screen):
             except NoMatches:
                 pass
         self._refresh_detail()
+
+    def action_copy_panel(self) -> None:
+        try:
+            text = self._current_copy_text()
+            if not text.strip():
+                self.notify("Nothing to copy.", severity="warning")
+                return
+            method = _copy_to_clipboard(text)
+            self.notify(f"Copied {len(text):,} chars via {method}.")
+        except Exception as exc:
+            self.notify(f"Copy failed: {exc}", severity="error")
+
+    def _current_copy_text(self) -> str:
+        if not self._samples or self._sel >= len(self._samples):
+            return ""
+        s = self._samples[self._sel]
+        sd = self._run_dir / f"sample_{self._sel:02d}"
+        return self._panel_raw_content(sd, s)
 
     def _refresh_detail(self) -> None:
         if not self._samples or self._sel >= len(self._samples):
@@ -524,6 +714,44 @@ class DetailScreen(Screen):
         elif p == "final_code":
             return _extract_final_code(sd)
         return "(unknown panel)"
+
+    def _panel_raw_content(self, sd: Path, s: SampleState) -> str:
+        p = self._panel
+        if p == "prompt":
+            rec = sd / "prompt_record.json"
+            if not rec.exists():
+                return ""
+            try:
+                d = json.loads(rec.read_text())
+                return f"System:\n{d.get('system', '')}\n\nUser:\n{d.get('prompt', '')}"
+            except Exception:
+                return _read_file_raw(rec)
+        if p == "proposal":
+            return _read_file_raw(sd / "proposal.txt")
+        if p == "worker_input":
+            return _read_file_raw(sd / "worker_prompt.txt")
+        if p == "worker_log":
+            return _read_file_raw(sd / "worker.log")
+        if p == "eval_log":
+            path = sd / "eval.log"
+            if not path.exists():
+                path = sd / "workspace" / "eval.log"
+            return _read_file_raw(path)
+        if p == "result":
+            result_path = sd / "result.json"
+            if result_path.exists():
+                return _read_file_raw(result_path)
+            baseline, thresh = BASELINES.get(
+                (self._task_name, self._subtask), (0.0, 0.0)
+            )
+            return _strip_markup(_format_result(sd, s, baseline, thresh))
+        if p == "abstract":
+            return _extract_abstract_raw(sd / "proposal.txt")
+        if p == "worker_steps":
+            return _strip_markup(_extract_worker_steps(sd / "worker.log"))
+        if p == "final_code":
+            return _extract_final_code_raw(sd)
+        return ""
 
 
 # ── README content ───────────────────────────────────────────────────────────
@@ -703,60 +931,96 @@ TabbedContent { height: 1fr; }
 TabbedContent > ContentSwitcher { height: 1fr; }
 TabPane { padding: 0; layout: vertical; height: 1fr; }
 
-#status-bar {
+.status-bar {
     height: 1; padding: 0 1;
     background: $surface-darken-1; color: $text-muted;
 }
 
-#matrix-area { height: 1fr; }
+.matrix-area { height: 1fr; }
 
 DataTable { height: 1fr; }
 DataTable > .datatable--header { background: $primary-darken-2; color: $text; }
 DataTable > .datatable--cursor { background: $accent-darken-1; }
 
-#detail-pane {
+.detail-pane {
     height: 9;
     border-top: solid $primary-darken-2;
     padding: 0 1;
     layout: vertical;
 }
-#detail-pane-title {
+.detail-pane-title {
     height: 1; color: $primary; text-style: bold;
 }
-#detail-pane-samples {
+.detail-pane-samples {
     height: 2; color: $text;
 }
-#detail-pane-hint {
+.detail-pane-hint {
     height: 1; color: $text-muted;
 }
-#detail-pane-stats {
+.detail-pane-stats {
     height: 2; color: $text-muted;
 }
 
 #readme-scroll { height: 1fr; padding: 1 3; }
 
-/* Prompts tab */
-#prompts-split { height: 1fr; layout: horizontal; }
-#prompts-list-panel {
+/* MLS vs MLE task tab visual differentiation */
+.mls-tabpane .status-bar {
+    background: $primary-darken-3; color: $primary-lighten-2;
+}
+.mls-tabpane .detail-pane {
+    border-top: solid $primary-darken-1;
+}
+.mls-tabpane .prompts-list-title {
+    background: $primary-darken-1;
+}
+
+.mle-tabpane .status-bar {
+    background: $warning-darken-3; color: $warning-lighten-1;
+}
+.mle-tabpane .detail-pane {
+    border-top: solid $warning-darken-1;
+}
+.mle-tabpane .prompts-list-title {
+    background: $warning-darken-2; color: $text;
+}
+
+.worker-only-tabpane .status-bar {
+    background: $success-darken-3; color: $success-lighten-1;
+}
+.worker-only-tabpane .detail-pane {
+    border-top: solid $success-darken-1;
+}
+.worker-only-tabpane .prompts-list-title {
+    background: $success-darken-2; color: $text;
+}
+
+/* Per-task prompts panel (embedded inside each task TabPane sub-tab) */
+.prompts-split { height: 1fr; layout: horizontal; }
+.prompts-list-panel {
     width: 32;
     border-right: solid $primary-darken-2;
     layout: vertical;
 }
-#prompts-list-title {
+.prompts-list-title {
     height: 1; background: $primary; color: $text;
     text-align: center; padding: 0 1;
 }
-#prompts-list { height: 1fr; }
-#prompts-actions {
+.prompts-list { height: 1fr; }
+.prompts-actions {
     height: 3; layout: horizontal; align: left middle;
     padding: 0 1; background: $surface-darken-1;
 }
-#build-all-btn  { min-width: 14; margin-right: 1; }
-#prompts-status { color: $text-muted; }
-#prompts-right  { width: 1fr; layout: vertical; }
-#prompts-meta   { height: 2; padding: 0 1; color: $text-muted; }
-#prompts-scroll { height: 1fr; }
-#prompts-content { padding: 1 2; }
+.build-all-btn  { min-width: 14; margin-right: 1; }
+.prompt-copy-btn { min-width: 9; margin-right: 1; }
+.prompts-status { color: $text-muted; }
+.prompts-right  { width: 1fr; layout: vertical; }
+.prompts-meta-row {
+    height: 3; layout: horizontal; align: left middle;
+    padding: 0 1; background: $surface-darken-1;
+}
+.prompts-meta   { width: 1fr; color: $text-muted; }
+.prompts-scroll { height: 1fr; }
+.prompts-content { padding: 1 2; }
 """
 
 
@@ -778,97 +1042,247 @@ class DashboardApp(App):
         super().__init__()
         self._runs_dir = runs_dir
         self._records: list[RunRecord] = []
-        # Latest run per (model_label, strategy)
-        self._cell_run: dict[tuple[str, str], RunRecord] = {}
-        # Cached samples per run_dir
-        self._sample_cache: dict[str, list[SampleState]] = {}
-        self._model_order: list[str] = []
-        # Currently highlighted cell
-        self._sel_model: str = ""
-        self._sel_strategy: str = ""
-        self._table_ready = False
+        # Per-task: latest run per (model_label, strategy)
+        self._cell_run: dict[str, dict[tuple[str, str], RunRecord]] = {
+            t: {} for t in ALL_TASKS
+        }
+        self._model_order: dict[str, list[str]] = {t: [] for t in ALL_TASKS}
+        # Active task tab
+        self._active_task: str = ALL_TASKS[0]
+        # Currently highlighted cell (per task)
+        self._sel_model: dict[str, str] = {t: "" for t in ALL_TASKS}
+        self._sel_strategy: dict[str, str] = {t: "" for t in ALL_TASKS}
+        self._tables_ready: set[str] = set()
+        # Per-task prompts state
+        self._prompts_sel_strategy: dict[str, str] = {
+            t: _task_strategies(t)[0] for t in ALL_TASKS
+        }
+        self._building_prompts: dict[str, bool] = {t: False for t in ALL_TASKS}
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+
+    def _short_task_label(self, task: str) -> str:
+        """Return a short tab label for a task name."""
+        _labels = {
+            "dl_lr_schedule": "LR Schedule",
+            "dl_activation_function": "Activation Fn",
+            "cv_data_augmentation": "Data Augment",
+            "jigsaw-unintended-bias-in-toxicity-classification": "Jigsaw",
+            "smartphone-decimeter-2022": "Smartphone",
+            "petfinder-pawpularity-score": "PetFinder",
+            "cassava-leaf-disease-classification": "Cassava",
+            "mle_spooky_author": "Spooky Author",
+        }
+        return _labels.get(task, task)
+
+    def _tid(self, task: str) -> str:
+        """CSS-safe task identifier (replaces _ with -)."""
+        return task.replace("_", "-")
+
+    def _matrix_id(self, task: str) -> str:
+        return f"matrix-{self._tid(task)}"
+
+    def _task_from_matrix_id(self, widget_id: str | None) -> str | None:
+        if not widget_id or not widget_id.startswith("matrix-"):
+            return None
+        for task in ALL_TASKS:
+            if widget_id == self._matrix_id(task):
+                return task
+        return None
+
+    def _task_from_table_event(self, event) -> str | None:
+        table = getattr(event, "control", None)
+        return self._task_from_matrix_id(getattr(table, "id", None))
+
+    def _task_from_focused_table(self) -> str | None:
+        focused = getattr(self, "focused", None)
+        return self._task_from_matrix_id(getattr(focused, "id", None))
+
+    def _sync_selection_from_table(self, table: DataTable, task: str) -> None:
+        try:
+            cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
+            row_key = str(cell_key.row_key.value)
+        except Exception:
+            return
+        if "||" not in row_key:
+            return
+        model, strategy = row_key.split("||", 1)
+        self._active_task = task
+        self._sel_model[task] = model
+        self._sel_strategy[task] = strategy
+
+    def _status_id(self, task: str) -> str:
+        return f"status-{self._tid(task)}"
+
+    def _detail_id(self, task: str) -> str:
+        return f"detail-{self._tid(task)}"
+
+    def _prompts_list_id(self, task: str) -> str:
+        return f"plist-{self._tid(task)}"
+
+    def _prompts_meta_id(self, task: str) -> str:
+        return f"pmeta-{self._tid(task)}"
+
+    def _prompts_content_id(self, task: str) -> str:
+        return f"pcontent-{self._tid(task)}"
+
+    def _prompts_status_id(self, task: str) -> str:
+        return f"pstatus-{self._tid(task)}"
+
+    def _build_all_btn_id(self, task: str) -> str:
+        return f"pbuild-all-{self._tid(task)}"
+
+    def _force_rebuild_btn_id(self, task: str) -> str:
+        return f"pforce-{self._tid(task)}"
+
+    def _rebuild_one_btn_id(self, task: str) -> str:
+        return f"prebuild-one-{self._tid(task)}"
+
+    def _copy_prompt_btn_id(self, task: str) -> str:
+        return f"pcopy-{self._tid(task)}"
 
     # ── Compose ────────────────────────────────────────────────────────────────
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with TabbedContent(initial="tab-dashboard"):
-            with TabPane("Dashboard", id="tab-dashboard"):
-                yield Static("Loading…", id="status-bar")
-                with Vertical(id="matrix-area"):
-                    t = DataTable(id="matrix", show_cursor=True, zebra_stripes=True)
-                    t.cursor_type = "cell"
-                    yield t
-                with Vertical(id="detail-pane"):
-                    yield Static("Select a cell to see details", id="detail-pane-title")
-                    yield Static("", id="detail-pane-samples")
-                    yield Static("", id="detail-pane-stats")
-                    yield Static("Press Enter to open full detail view", id="detail-pane-hint")
+        with TabbedContent(initial=f"tab-{self._tid(ALL_TASKS[0])}"):
+            for task in ALL_TASKS:
+                tid = self._tid(task)
+                is_mle = task in _MLE_TASKS
+                tab_class = "mle-tabpane" if is_mle else "mls-tabpane"
+                prefix = "MLE: " if is_mle else "MLS: "
+                label = prefix + self._short_task_label(task)
+                with TabPane(label, id=f"tab-{tid}", classes=tab_class):
+                    # Inner sub-tabs: Runs | Prompts
+                    with TabbedContent(initial=f"subtab-runs-{tid}"):
+                        with TabPane("Runs", id=f"subtab-runs-{tid}"):
+                            yield Static("Loading…", id=self._status_id(task),
+                                         classes="status-bar")
+                            with Vertical(id=f"matrix-area-{tid}", classes="matrix-area"):
+                                t = DataTable(id=self._matrix_id(task),
+                                              show_cursor=True, zebra_stripes=True)
+                                t.cursor_type = "cell"
+                                yield t
+                            with Vertical(id=self._detail_id(task), classes="detail-pane"):
+                                yield Static("Select a cell to see details",
+                                             id=f"detail-title-{tid}",
+                                             classes="detail-pane-title")
+                                yield Static("", id=f"detail-samples-{tid}",
+                                             classes="detail-pane-samples")
+                                yield Static("", id=f"detail-stats-{tid}",
+                                             classes="detail-pane-stats")
+                                yield Static("Press Enter to open full detail view",
+                                             id=f"detail-hint-{tid}",
+                                             classes="detail-pane-hint")
+                        with TabPane("Prompts", id=f"subtab-prompts-{tid}"):
+                            with Horizontal(classes="prompts-split"):
+                                with Vertical(classes="prompts-list-panel"):
+                                    yield Static("Strategy", classes="prompts-list-title")
+                                    yield ListView(id=self._prompts_list_id(task),
+                                                   classes="prompts-list")
+                                    with Horizontal(classes="prompts-actions"):
+                                        yield Button("Build All",
+                                                     id=self._build_all_btn_id(task),
+                                                     classes="build-all-btn",
+                                                     variant="primary")
+                                        yield Button("Force Rebuild",
+                                                     id=self._force_rebuild_btn_id(task),
+                                                     classes="build-all-btn",
+                                                     variant="warning")
+                                        yield Button("Rebuild Selected",
+                                                     id=self._rebuild_one_btn_id(task),
+                                                     variant="default")
+                                        yield Static("", id=self._prompts_status_id(task),
+                                                     classes="prompts-status")
+                                with Vertical(classes="prompts-right"):
+                                    with Horizontal(classes="prompts-meta-row"):
+                                        yield Static("", id=self._prompts_meta_id(task),
+                                                     classes="prompts-meta")
+                                        yield Button("Copy",
+                                                     id=self._copy_prompt_btn_id(task),
+                                                     classes="prompt-copy-btn")
+                                    with VerticalScroll(classes="prompts-scroll"):
+                                        yield Static(
+                                            "Select a strategy to view its prompt.",
+                                            id=self._prompts_content_id(task),
+                                            classes="prompts-content",
+                                            markup=True,
+                                        )
             with TabPane("How to Run", id="tab-readme"):
                 with VerticalScroll(id="readme-scroll"):
                     yield Markdown(README_MD)
-            with TabPane("Prompts", id="tab-prompts"):
-                with Horizontal(id="prompts-split"):
-                    with Vertical(id="prompts-list-panel"):
-                        yield Static("Strategy", id="prompts-list-title")
-                        yield ListView(id="prompts-list")
-                        with Horizontal(id="prompts-actions"):
-                            yield Button("Build All", id="build-all-btn", variant="primary")
-                            yield Button("Force Rebuild", id="force-rebuild-btn", variant="warning")
-                            yield Button("Rebuild Selected", id="rebuild-one-btn", variant="default")
-                            yield Static("", id="prompts-status")
-                    with Vertical(id="prompts-right"):
-                        yield Static("", id="prompts-meta")
-                        with VerticalScroll(id="prompts-scroll"):
-                            yield Static("Select a strategy to view its prompt.", id="prompts-content", markup=True)
         yield Footer()
 
     # ── Mount ─────────────────────────────────────────────────────────────────
 
     def on_mount(self) -> None:
-        self._setup_table()
+        for task in ALL_TASKS:
+            self._setup_table(task)
         self._load_and_rebuild()
         self.set_interval(3.0, self._poll)
-        self._setup_prompts_list()
-        self._prompts_sel_strategy: str = ALL_STRATEGIES[0]
-        self._building_prompts: bool = False
+        for task in ALL_TASKS:
+            self._setup_prompts_list(task)
 
-    def _setup_table(self) -> None:
-        table = self.query_one("#matrix", DataTable)
+    def on_tabbed_content_tab_activated(
+        self, event: TabbedContent.TabActivated
+    ) -> None:
+        tab_id = str(event.tab.id) if event.tab else ""
+        for task in ALL_TASKS:
+            if tab_id == f"tab-{self._tid(task)}":
+                self._active_task = task
+                break
+
+    def _setup_table(self, task: str) -> None:
+        table = self.query_one(f"#{self._matrix_id(task)}", DataTable)
         table.add_column("Checkpoint", key="checkpoint", width=36)
         table.add_column("Strategy",   key="strategy",   width=26)
         table.add_column("Subtask",    key="subtask",    width=20)
         table.add_column("Progress",   key="progress",   width=14)
         table.add_column("Pass/Done",  key="passdone",   width=12)
         table.add_column("Mean Δ",     key="meandelta",  width=12)
-        self._table_ready = True
+        self._tables_ready.add(task)
 
     # ── Data loading ──────────────────────────────────────────────────────────
 
     def _load_and_rebuild(self) -> None:
         self._records = load_registry(self._runs_dir)
         self._rebuild_cell_map()
-        self._rebuild_table()
+        for task in ALL_TASKS:
+            self._rebuild_table(task)
         self._update_status()
 
     def _rebuild_cell_map(self) -> None:
-        """Group records by (model_label, strategy), keeping the latest per cell."""
-        grouped: dict[tuple[str, str], list[RunRecord]] = {}
+        """Group records by task → (model_label, strategy), keeping latest per cell.
+
+        Runs with fewer than _MIN_SAMPLES samples are treated as incomplete and
+        excluded so orphaned 1-sample killed runs don't pollute the matrix.
+        Intentional generate-only preview runs are kept.
+        """
+        grouped: dict[str, dict[tuple[str, str], list[RunRecord]]] = {
+            t: {} for t in ALL_TASKS
+        }
         for r in self._records:
-            # Derive strategy from record: prefer explicit field, else infer from model_label
+            task = r.task if r.task in ALL_TASKS else None
+            if task is None:
+                continue
+            # Drop incomplete runs (orphans from killed sweeps)
+            run_dir = Path(r.run_dir)
+            samples = _load_samples(run_dir)
+            if len(samples) < _MIN_SAMPLES and not _is_prompt_only_run(run_dir, samples):
+                continue
             strategy = r.strategy or _infer_strategy(r.model_label)
             key = (r.model_label, strategy)
-            grouped.setdefault(key, []).append(r)
+            grouped[task].setdefault(key, []).append(r)
 
-        self._cell_run = {
-            key: sorted(runs, key=lambda r: r.started_at)[-1]
-            for key, runs in grouped.items()
-        }
-        # All model labels, sorted
-        self._model_order = sorted(
-            {r.model_label for r in self._records},
-            key=model_sort_key,
-        )
+        for task in ALL_TASKS:
+            self._cell_run[task] = {
+                key: sorted(runs, key=lambda r: r.started_at)[-1]
+                for key, runs in grouped[task].items()
+            }
+            self._model_order[task] = sorted(
+                {r.model_label for runs in grouped[task].values() for r in runs},
+                key=model_sort_key,
+            )
 
     def _get_samples(self, run_dir: str) -> list[SampleState]:
         """Cached sample state read (refreshed on every poll)."""
@@ -876,15 +1290,15 @@ class DashboardApp(App):
 
     # ── Table build/update ────────────────────────────────────────────────────
 
-    def _row_keys(self) -> list[tuple[str, str]]:
-        """All (model_label, strategy) pairs in display order."""
+    def _row_keys(self, task: str) -> list[tuple[str, str]]:
+        """All (model_label, strategy) pairs for *task* in display order."""
+        cell_run = self._cell_run[task]
         pairs: list[tuple[str, str]] = []
-        for model in self._model_order:
+        for model in self._model_order[task]:
             for strategy in STRATEGY_COLS:
-                if (model, strategy) in self._cell_run:
+                if (model, strategy) in cell_run:
                     pairs.append((model, strategy))
-            # Also include strategies not in STRATEGY_COLS (e.g. inferred old runs)
-            for (m, s), _ in self._cell_run.items():
+            for (m, s) in cell_run:
                 if m == model and s not in STRATEGY_COLS and (m, s) not in pairs:
                     pairs.append((m, s))
         return pairs
@@ -892,29 +1306,28 @@ class DashboardApp(App):
     def _row_key_str(self, model: str, strategy: str) -> str:
         return f"{model}||{strategy}"
 
-    def _rebuild_table(self) -> None:
-        if not self._table_ready:
+    def _rebuild_table(self, task: str) -> None:
+        if task not in self._tables_ready:
             return
-        table = self.query_one("#matrix", DataTable)
+        table = self.query_one(f"#{self._matrix_id(task)}", DataTable)
         table.clear()
         prev_model = ""
-        for model, strategy in self._row_keys():
-            # Show checkpoint label only on first strategy sub-row; blank for subsequent
+        for model, strategy in self._row_keys(task):
             ckpt_label = model if model != prev_model else "  ↳"
             prev_model = model
-            rec = self._cell_run.get((model, strategy))
+            rec = self._cell_run[task].get((model, strategy))
             subtask = rec.subtask if rec else ""
-            prog, passdone, meandelta = self._row_cells(model, strategy)
+            prog, passdone, meandelta = self._row_cells(task, model, strategy)
             row_key = self._row_key_str(model, strategy)
             table.add_row(ckpt_label, strategy, subtask, prog, passdone, meandelta,
                           key=row_key)
 
-    def _update_table_cells(self) -> None:
-        if not self._table_ready or not self._model_order:
+    def _update_table_cells(self, task: str) -> None:
+        if task not in self._tables_ready or not self._model_order[task]:
             return
-        table = self.query_one("#matrix", DataTable)
-        for model, strategy in self._row_keys():
-            prog, passdone, meandelta = self._row_cells(model, strategy)
+        table = self.query_one(f"#{self._matrix_id(task)}", DataTable)
+        for model, strategy in self._row_keys(task):
+            prog, passdone, meandelta = self._row_cells(task, model, strategy)
             row_key = self._row_key_str(model, strategy)
             for col_key, val in (("progress", prog), ("passdone", passdone), ("meandelta", meandelta)):
                 try:
@@ -922,9 +1335,9 @@ class DashboardApp(App):
                 except Exception:
                     pass
 
-    def _row_cells(self, model: str, strategy: str) -> tuple[str, str, str]:
-        """Return (progress, pass/done, mean_delta) strings for a (model, strategy) row."""
-        rec = self._cell_run.get((model, strategy))
+    def _row_cells(self, task: str, model: str, strategy: str) -> tuple[str, str, str]:
+        """Return (progress, pass/done, mean_delta) strings for a (task, model, strategy) row."""
+        rec = self._cell_run[task].get((model, strategy))
         if rec is None:
             return "—", "—", "—"
         samples = self._get_samples(rec.run_dir)
@@ -932,6 +1345,7 @@ class DashboardApp(App):
             return "0/0", "—", "—"
         total = rec.n_samples or len(samples)
         done  = [s for s in samples if s.step == PipelineStep.DONE]
+        generated = [s for s in samples if s.step == PipelineStep.GENERATED]
         errs  = [s for s in samples if s.step == PipelineStep.ERROR]
         # "active" = in worker or eval (truly consuming a GPU slot right now)
         active = [s for s in samples if s.step in (
@@ -941,6 +1355,9 @@ class DashboardApp(App):
             PipelineStep.BUILDING_PROMPT, PipelineStep.GENERATING)]
         passed = [s for s in done if s.passed]
         n_fin  = len(done) + len(errs)
+
+        if generated and not done and not errs and not active and not generating:
+            return f"{len(generated)}/{total} prompt", "—", "—"
 
         # Progress: "fin/total  ⏳Nw Ng" where Nw=worker-active, Ng=generating
         parts = [f"{n_fin}/{total}"]
@@ -970,8 +1387,8 @@ class DashboardApp(App):
         return prog, passdone, meandelta
 
     # kept for backward compat (used by detail pane)
-    def _cell_text(self, model: str, strategy: str) -> str:
-        rec = self._cell_run.get((model, strategy))
+    def _cell_text(self, task: str, model: str, strategy: str) -> str:
+        rec = self._cell_run[task].get((model, strategy))
         if rec is None:
             return "—"
         samples = self._get_samples(rec.run_dir)
@@ -982,12 +1399,13 @@ class DashboardApp(App):
     def _poll(self) -> None:
         new_records = load_registry(self._runs_dir)
         if len(new_records) != len(self._records):
-            # New runs registered — full rebuild
             self._records = new_records
             self._rebuild_cell_map()
-            self._rebuild_table()
+            for task in ALL_TASKS:
+                self._rebuild_table(task)
         else:
-            self._update_table_cells()
+            for task in ALL_TASKS:
+                self._update_table_cells(task)
         self._update_status()
         self._update_detail_pane()
 
@@ -1001,46 +1419,49 @@ class DashboardApp(App):
         if n > 0:
             self._load_and_rebuild()
 
-    # ── Prompts tab ───────────────────────────────────────────────────────────
+    # ── Prompts panel (per-task) ───────────────────────────────────────────────
 
-    _TASK_FOR_PROMPTS = "dl_lr_schedule"
-
-    def _prompt_status_icon(self, strategy: str) -> str:
-        entry = load_cached(self._TASK_FOR_PROMPTS, strategy, self._runs_dir)
+    def _prompt_status_icon(self, task: str, strategy: str) -> str:
+        entry = load_cached(task, strategy, self._runs_dir)
         return "✓" if entry else "○"
 
-    def _setup_prompts_list(self) -> None:
+    def _ps_item_id(self, task: str, strategy: str) -> str:
+        """Unique ListItem id for a (task, strategy) pair."""
+        return f"ps-{self._tid(task)}-{strategy}"
+
+    def _setup_prompts_list(self, task: str) -> None:
         try:
-            lv = self.query_one("#prompts-list", ListView)
+            lv = self.query_one(f"#{self._prompts_list_id(task)}", ListView)
             lv.clear()
-            for s in ALL_STRATEGIES:
-                icon = self._prompt_status_icon(s)
-                lv.append(ListItem(Static(f" {icon}  {s}"), id=f"ps-{s}"))
+            for s in _task_strategies(task):
+                icon = self._prompt_status_icon(task, s)
+                lv.append(ListItem(Static(f" {icon}  {s}"), id=self._ps_item_id(task, s)))
         except NoMatches:
             pass
 
-    def _refresh_prompts_list(self) -> None:
-        for s in ALL_STRATEGIES:
-            icon = self._prompt_status_icon(s)
+    def _refresh_prompts_list(self, task: str) -> None:
+        for s in _task_strategies(task):
+            icon = self._prompt_status_icon(task, s)
             try:
-                item = self.query_one(f"#ps-{s}", ListItem)
+                item = self.query_one(f"#{self._ps_item_id(task, s)}", ListItem)
                 item.query_one(Static).update(f" {icon}  {s}")
             except NoMatches:
                 pass
 
-    def _show_strategy_prompt(self, strategy: str) -> None:
-        entry = load_cached(self._TASK_FOR_PROMPTS, strategy, self._runs_dir)
+    def _show_strategy_prompt(self, task: str, strategy: str) -> None:
+        entry = load_cached(task, strategy, self._runs_dir)
         try:
-            meta_widget = self.query_one("#prompts-meta", Static)
-            content_widget = self.query_one("#prompts-content", Static)
+            meta_widget = self.query_one(f"#{self._prompts_meta_id(task)}", Static)
+            content_widget = self.query_one(f"#{self._prompts_content_id(task)}", Static)
         except NoMatches:
             return
 
         if entry is None:
             meta_widget.update(f"{strategy}  —  not built yet")
+            n_strats = len(_task_strategies(task))
             content_widget.update(
                 "Prompt not built yet.\n\n"
-                "Click [bold]Build All[/bold] to synthesize all 5 strategy prompts.\n"
+                f"Click [bold]Build All[/bold] to synthesize all {n_strats} strategy prompts.\n"
                 "This makes LLM API calls and may take ~2–5 minutes."
             )
             return
@@ -1049,46 +1470,74 @@ class DashboardApp(App):
         n_fl   = entry.get("n_frontlines", 3)
         built  = entry.get("built_at", "")[:10]
         meta_widget.update(
-            f"{strategy}  |  {n_refs} refs ({n_fl} frontlines + {n_refs - n_fl} from ref lists)"
+            f"{strategy}  |  {n_refs} refs ({n_fl} frontlines + {n_refs - n_fl if isinstance(n_refs, int) else '?'} from ref lists)"
             f"  |  built {built}"
         )
 
         system = entry.get("system", "")
         prompt = entry.get("prompt", "")
-        # Show system prompt compactly, then full user prompt
         content_widget.update(
             f"[bold cyan]── SYSTEM ──[/bold cyan]\n{system}\n\n"
             f"[bold cyan]── USER ({strategy}) ──[/bold cyan]\n{prompt}"
         )
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
-        if event.list_view.id != "prompts-list":
-            return
+        lv_id = event.list_view.id or ""
         if event.item is None:
             return
         item_id = getattr(event.item, "id", "") or ""
-        if item_id.startswith("ps-"):
-            self._prompts_sel_strategy = item_id[3:]
-            self._show_strategy_prompt(self._prompts_sel_strategy)
+        # Identify which task this list belongs to
+        for task in ALL_TASKS:
+            if lv_id == self._prompts_list_id(task):
+                prefix = f"ps-{self._tid(task)}-"
+                if item_id.startswith(prefix):
+                    strategy = item_id[len(prefix):]
+                    self._prompts_sel_strategy[task] = strategy
+                    self._show_strategy_prompt(task, strategy)
+                return
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "build-all-btn":
-            self._start_build_all(force=False)
-        elif event.button.id == "force-rebuild-btn":
-            self._start_build_all(force=True)
-        elif event.button.id == "rebuild-one-btn":
-            self._start_build_one(self._prompts_sel_strategy, force=True)
+        btn_id = event.button.id or ""
+        for task in ALL_TASKS:
+            if btn_id == self._build_all_btn_id(task):
+                self._start_build_all(task, force=False)
+                return
+            elif btn_id == self._force_rebuild_btn_id(task):
+                self._start_build_all(task, force=True)
+                return
+            elif btn_id == self._rebuild_one_btn_id(task):
+                self._start_build_one(task, self._prompts_sel_strategy[task], force=True)
+                return
+            elif btn_id == self._copy_prompt_btn_id(task):
+                self._copy_strategy_prompt(task)
+                return
 
-    def _start_build_all(self, force: bool = False) -> None:
-        if self._building_prompts:
+    def _copy_strategy_prompt(self, task: str) -> None:
+        strategy = self._prompts_sel_strategy[task]
+        entry = load_cached(task, strategy, self._runs_dir)
+        if entry is None:
+            self.notify(f"{strategy} prompt is not built yet.", severity="warning")
+            return
+        text = (
+            f"System:\n{entry.get('system', '')}\n\n"
+            f"User ({strategy}):\n{entry.get('prompt', '')}"
+        )
+        try:
+            method = _copy_to_clipboard(text)
+            self.notify(f"Copied {strategy} prompt ({len(text):,} chars) via {method}.")
+        except Exception as exc:
+            self.notify(f"Copy failed: {exc}", severity="error")
+
+    def _start_build_all(self, task: str, force: bool = False) -> None:
+        if self._building_prompts[task]:
             self.notify("Build already running…", severity="warning")
             return
-        self._building_prompts = True
+        self._building_prompts[task] = True
         try:
             label = "⏳ rebuilding…" if force else "⏳ building…"
-            self.query_one("#prompts-status", Static).update(label)
-            self.query_one("#build-all-btn", Button).disabled = True
-            self.query_one("#force-rebuild-btn", Button).disabled = True
+            self.query_one(f"#{self._prompts_status_id(task)}", Static).update(label)
+            self.query_one(f"#{self._build_all_btn_id(task)}", Button).disabled = True
+            self.query_one(f"#{self._force_rebuild_btn_id(task)}", Button).disabled = True
         except NoMatches:
             pass
 
@@ -1097,89 +1546,90 @@ class DashboardApp(App):
         def _build():
             from benchmark.prompt_cache import build_all as _build_all
             _build_all(
-                self._TASK_FOR_PROMPTS,
+                task,
                 runs_dir,
                 force=force,
-                on_progress=lambda s, e: self.post_message(PromptBuilt(s, e)),
+                on_progress=lambda s, e: self.post_message(PromptBuilt(task, s, e)),
             )
 
         threading.Thread(target=_build, daemon=True).start()
 
-    def _start_build_one(self, strategy: str, force: bool = True) -> None:
-        if self._building_prompts:
+    def _start_build_one(self, task: str, strategy: str, force: bool = True) -> None:
+        if self._building_prompts[task]:
             self.notify("Build already running…", severity="warning")
             return
-        self._building_prompts = True
+        self._building_prompts[task] = True
         try:
-            self.query_one("#prompts-status", Static).update(f"⏳ rebuilding {strategy}…")
-            for btn_id in ("build-all-btn", "force-rebuild-btn", "rebuild-one-btn"):
+            self.query_one(f"#{self._prompts_status_id(task)}", Static).update(
+                f"⏳ rebuilding {strategy}…"
+            )
+            for btn_id in (self._build_all_btn_id(task),
+                           self._force_rebuild_btn_id(task),
+                           self._rebuild_one_btn_id(task)):
                 self.query_one(f"#{btn_id}", Button).disabled = True
         except NoMatches:
             pass
 
         runs_dir = self._runs_dir
-        task_name = self._TASK_FOR_PROMPTS
 
         def _build():
             from benchmark.prompt_cache import build_one as _build_one
-            entry = _build_one(task_name, strategy, runs_dir, force=force)
-            self.post_message(PromptBuilt(strategy, entry))
+            entry = _build_one(task, strategy, runs_dir, force=force)
+            self.post_message(PromptBuilt(task, strategy, entry))
 
         threading.Thread(target=_build, daemon=True).start()
 
     def on_prompt_built(self, msg: PromptBuilt) -> None:
-        self._refresh_prompts_list()
-        # If the user is currently viewing this strategy, refresh the content
-        if msg.strategy == self._prompts_sel_strategy:
-            self._show_strategy_prompt(msg.strategy)
-        # Check if all done
+        task = msg.task
+        self._refresh_prompts_list(task)
+        if msg.strategy == self._prompts_sel_strategy[task]:
+            self._show_strategy_prompt(task, msg.strategy)
+        strats = _task_strategies(task)
         all_done = all(
-            load_cached(self._TASK_FOR_PROMPTS, s, self._runs_dir) is not None
-            for s in ALL_STRATEGIES
-        )
-        # Re-enable buttons once this strategy's build completes
-        # (for single-strategy builds, done immediately; for build-all, done after last)
-        all_done = all(
-            load_cached(self._TASK_FOR_PROMPTS, s, self._runs_dir) is not None
-            for s in ALL_STRATEGIES
+            load_cached(task, s, self._runs_dir) is not None for s in strats
         )
         if msg.entry is not None or all_done:
-            self._building_prompts = False
+            self._building_prompts[task] = False
             status = "✓ all built" if all_done else f"✓ {msg.strategy}"
             try:
-                self.query_one("#prompts-status", Static).update(status)
-                for btn_id in ("build-all-btn", "force-rebuild-btn", "rebuild-one-btn"):
+                self.query_one(f"#{self._prompts_status_id(task)}", Static).update(status)
+                for btn_id in (self._build_all_btn_id(task),
+                               self._force_rebuild_btn_id(task),
+                               self._rebuild_one_btn_id(task)):
                     self.query_one(f"#{btn_id}", Button).disabled = False
             except NoMatches:
                 pass
             if all_done:
-                self.notify("All 5 strategy prompts built and cached.")
+                self.notify(f"All strategy prompts built for {self._short_task_label(task)}.")
             else:
                 self.notify(f"{msg.strategy} rebuilt.")
 
     # ── Status bar ────────────────────────────────────────────────────────────
 
     def _update_status(self) -> None:
-        all_samples = [
-            s
-            for rec in self._cell_run.values()
-            for s in self._get_samples(rec.run_dir)
-        ]
-        n_runs = len(self._cell_run)
-        n_done = sum(1 for s in all_samples if s.step == PipelineStep.DONE)
-        n_err  = sum(1 for s in all_samples if s.step == PipelineStep.ERROR)
-        n_pass = sum(1 for s in all_samples if s.passed)
-        n_run  = sum(1 for s in all_samples
-                     if s.step not in (PipelineStep.DONE, PipelineStep.ERROR,
-                                       PipelineStep.PENDING))
-        total  = len(all_samples)
-        try:
-            self.query_one("#status-bar", Static).update(
-                f"{n_runs} cells | {total} samples: "
-                f"{n_done} done  {n_pass} passed  {n_err} errors  {n_run} running"
-            )
-        except NoMatches:
-            pass
+        for task in ALL_TASKS:
+            all_samples = [
+                s
+                for rec in self._cell_run[task].values()
+                for s in self._get_samples(rec.run_dir)
+            ]
+            n_runs = len(self._cell_run[task])
+            n_done = sum(1 for s in all_samples if s.step == PipelineStep.DONE)
+            n_generated = sum(1 for s in all_samples if s.step == PipelineStep.GENERATED)
+            n_err  = sum(1 for s in all_samples if s.step == PipelineStep.ERROR)
+            n_pass = sum(1 for s in all_samples if s.passed)
+            n_run  = sum(1 for s in all_samples
+                         if s.step not in (PipelineStep.DONE, PipelineStep.ERROR,
+                                           PipelineStep.GENERATED, PipelineStep.PENDING))
+            total  = len(all_samples)
+            try:
+                self.query_one(f"#{self._status_id(task)}", Static).update(
+                    f"{n_runs} cells | {total} samples: "
+                    f"{n_generated} prompts  {n_done} done  "
+                    f"{n_pass} passed  {n_err} errors  {n_run} running"
+                )
+            except NoMatches:
+                pass
 
     # ── Cell navigation ───────────────────────────────────────────────────────
 
@@ -1193,25 +1643,31 @@ class DashboardApp(App):
         if "||" not in row_key:
             return
         model, strategy = row_key.split("||", 1)
-        self._sel_model = model
-        self._sel_strategy = strategy
+        task = self._task_from_table_event(event) or self._active_task
+        self._active_task = task
+        self._sel_model[task] = model
+        self._sel_strategy[task] = strategy
         self._update_detail_pane()
 
     def _update_detail_pane(self) -> None:
-        if not self._sel_model:
+        task = self._active_task
+        tid = self._tid(task)
+        model = self._sel_model[task]
+        strategy = self._sel_strategy[task]
+        if not model:
             return
-        rec = self._cell_run.get((self._sel_model, self._sel_strategy))
+        rec = self._cell_run[task].get((model, strategy))
 
-        title = f"{self._sel_model}  ×  {self._sel_strategy}"
+        title = f"{model}  ×  {strategy}"
         if rec:
             title += f"  [dim](run {rec.run_id} · {rec.subtask} · {rec.machine})[/dim]"
         try:
-            self.query_one("#detail-pane-title", Static).update(title)
+            self.query_one(f"#detail-title-{tid}", Static).update(title)
         except NoMatches:
             pass
 
         if rec is None:
-            for wid in ("#detail-pane-samples", "#detail-pane-stats"):
+            for wid in (f"#detail-samples-{tid}", f"#detail-stats-{tid}"):
                 try:
                     self.query_one(wid, Static).update("No run registered for this cell.")
                 except NoMatches:
@@ -1220,29 +1676,30 @@ class DashboardApp(App):
 
         samples = self._get_samples(rec.run_dir)
 
-        # Sample chips
-        chips = "  ".join(_sample_label(s) for s in samples) if samples else "(no samples yet)"
+        prompt_only = samples and all(s.step == PipelineStep.GENERATED for s in samples)
+        chips = "" if prompt_only else (
+            "  ".join(_sample_label(s) for s in samples) if samples else "(no samples yet)"
+        )
         try:
-            self.query_one("#detail-pane-samples", Static).update(chips)
+            self.query_one(f"#detail-samples-{tid}", Static).update(chips)
         except NoMatches:
             pass
 
-        # Stats
         done = [s for s in samples if s.step == PipelineStep.DONE]
         imps = [s.improvement for s in done if s.improvement is not None]
-        if imps:
+        if prompt_only:
+            stats = "worker prompt ready; worker/eval not run"
+        elif imps:
             mean = sum(imps) / len(imps)
             sign = "+" if mean >= 0 else ""
             passed = sum(1 for s in done if s.passed)
-            baseline, thresh = BASELINES.get(
-                (rec.task, rec.subtask), (0.0, 0.0)
-            )
+            baseline, thresh = BASELINES.get((rec.task, rec.subtask), (0.0, 0.0))
             stats = (f"baseline={baseline:.2f}%  pass_threshold=+{thresh:.2f}%  "
                      f"mean_Δ={sign}{mean:.2f}%  passed={passed}/{len(done)}")
         else:
             stats = ""
         try:
-            self.query_one("#detail-pane-stats", Static).update(stats)
+            self.query_one(f"#detail-stats-{tid}", Static).update(stats)
         except NoMatches:
             pass
 
@@ -1250,19 +1707,35 @@ class DashboardApp(App):
 
     def on_data_table_cell_selected(self, event: DataTable.CellSelected) -> None:
         """DataTable fires CellSelected on Enter — use it to open detail view."""
+        task = self._task_from_table_event(event)
+        table = getattr(event, "control", None)
+        if task is not None and isinstance(table, DataTable):
+            self._sync_selection_from_table(table, task)
+            self._open_detail_for_task(task)
+            event.stop()
+            return
         self.action_open_detail()
 
     def action_open_detail(self) -> None:
-        if not self._sel_model or not self._sel_strategy:
+        task = self._task_from_focused_table() or self._active_task
+        focused = getattr(self, "focused", None)
+        if task is not None and isinstance(focused, DataTable):
+            self._sync_selection_from_table(focused, task)
+        self._open_detail_for_task(task)
+
+    def _open_detail_for_task(self, task: str) -> None:
+        model = self._sel_model[task]
+        strategy = self._sel_strategy[task]
+        if not model or not strategy:
             self.notify("Navigate to a row first", severity="warning")
             return
-        rec = self._cell_run.get((self._sel_model, self._sel_strategy))
+        rec = self._cell_run[task].get((model, strategy))
         if rec is None:
             self.notify("No run for this row yet", severity="warning")
             return
         self.push_screen(DetailScreen(
             run_dir=Path(rec.run_dir),
-            model_label=f"{self._sel_model} [{self._sel_strategy}]",
+            model_label=f"{model} [{strategy}]",
             subtask=rec.subtask,
             task_name=rec.task,
         ))

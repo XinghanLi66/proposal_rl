@@ -126,9 +126,23 @@ def build_sft_parquet(
         for line in f:
             try:
                 d = json.loads(line)
-                if not d.get("cot_proposal") or d.get("leakage_flagged"):
+                if d.get("leakage_flagged"):
                     continue
             except Exception:
+                continue
+
+            if isinstance(d.get("messages"), list):
+                messages = d["messages"]
+                if len(messages) < 2:
+                    continue
+                if not all(isinstance(m, dict) and m.get("role") and m.get("content") for m in messages):
+                    continue
+                records.append({"messages": messages})
+                if limit and len(records) >= limit:
+                    break
+                continue
+
+            if not d.get("cot_proposal"):
                 continue
 
             if strategy == "full_refs" and d.get("prompt"):

@@ -51,6 +51,7 @@ runs/rl/
 runs/eval/
 runs/exps/
 runs/logs/
+runs/preview_logs/
 runs/benchmark/
 runs/demo_saves/
 runs/dlc_cmds/

@@ -85,8 +85,19 @@ def _free_vram_mb(machine: str, gpu: str) -> int:
 _GEN_VRAM_MIN_MB = 16_000
 _GEN_VRAM_POLL_S = 30  # seconds between VRAM checks
 
-_WORKER_PROMPT_TEMPLATE = (Path(__file__).parent / "mls_worker_prompt.txt").read_text()
-WORKER_TIMEOUT = 7200  # 2 hours per worker (200-epoch MLS-Bench ResNet takes ~60-90 min)
+_MLS_WORKER_PROMPT_TEMPLATE = (Path(__file__).parent / "mls_worker_prompt.txt").read_text()
+_MLE_WORKER_PROMPT_TEMPLATE = (Path(__file__).parent / "mle_worker_prompt.txt").read_text()
+_MLS_WORKER_ONLY_TEMPLATE = (Path(__file__).parent / "worker_only_mls_prompt.txt").read_text()
+_MLE_WORKER_ONLY_TEMPLATE = (Path(__file__).parent / "worker_only_mle_prompt.txt").read_text()
+WORKER_TIMEOUT = 7200  # 2 hours per worker (MLS-Bench ResNet ~60-90 min; MLE-bench varies)
+
+
+def _worker_prompt_template(task) -> str:
+    """Return the right worker prompt template for the given task."""
+    from benchmark.tasks.mle_bench import MleBenchTask
+    if isinstance(task, MleBenchTask):
+        return _MLE_WORKER_PROMPT_TEMPLATE
+    return _MLS_WORKER_PROMPT_TEMPLATE
 
 # Env vars forwarded to remote SSH workers
 _FORWARDED_ENV_VARS = [
@@ -152,6 +163,7 @@ class PipelineStep(str, Enum):
     PENDING           = "pending"
     BUILDING_PROMPT   = "building_prompt"
     GENERATING        = "generating"
+    GENERATED         = "generated"      # proposal + worker_prompt.txt written; worker not run
     RUNNING_WORKER    = "running_worker"
     RUNNING_EVAL      = "running_eval"   # eval embedded in worker run.sh; this state unused for now
     DONE              = "done"
@@ -162,6 +174,7 @@ class PipelineStep(str, Enum):
             "pending":         "Pending",
             "building_prompt": "Building prompt",
             "generating":      "Generating proposal",
+            "generated":       "Worker prompt ready",
             "running_worker":  "Worker running",
             "running_eval":    "MLS eval running",
             "done":            "Done",
@@ -220,6 +233,9 @@ class BenchmarkConfig:
     subtask: str = ""       # e.g. "resnet20-cifar10"; empty = task default
     machine: str = ""       # SSH host for remote execution; "" = local
     temperature: float = 0.7 # checkpoint sampling temperature
+    generate_only: bool = False # stop after proposal + worker_prompt.txt
+    worker_timeout: int = 7200  # seconds before killing worker (override for long tasks)
+    max_turns: int = 30         # --max-turns passed to Claude Code CLI
 
     def save(self, run_dir: Path) -> None:
         (run_dir / "config.json").write_text(json.dumps(asdict(self), indent=2))
@@ -277,11 +293,12 @@ class BenchmarkPipeline:
         self._stop_event.set()
 
     def wait(self, poll_interval: float = 5.0) -> None:
-        """Block until every sample reaches DONE or ERROR."""
+        """Block until every sample reaches a terminal state."""
+        terminal = {PipelineStep.GENERATED, PipelineStep.DONE, PipelineStep.ERROR}
         while True:
             with self._lock:
                 samples = list(self._samples)
-            if all(s.step in (PipelineStep.DONE, PipelineStep.ERROR) for s in samples):
+            if all(s.step in terminal for s in samples):
                 return
             time.sleep(poll_interval)
 
@@ -319,12 +336,16 @@ class BenchmarkPipeline:
             self.on_state_change(i, self._samples[i])
 
     def _run_all(self) -> None:
-        """Generate proposals and dispatch workers immediately after each generation."""
+        """Generate proposals, then either write worker prompts or dispatch workers."""
         threads = []
         for i in range(self.config.n_samples):
             if self._stop_event.is_set():
                 break
-            if self._slot_pool is not None:
+            sample_t0 = time.time()
+            if self.config.strategy == "worker_only":
+                # No proposal model needed — skip generation entirely.
+                record, proposal = {}, ""
+            elif self._slot_pool is not None:
                 # Generation also uses the global slot pool so model inference
                 # cannot compete with worker evals on the same GPUs.
                 caller = f"sample_{i:02d}:generate"
@@ -334,7 +355,24 @@ class BenchmarkPipeline:
                     )
             else:
                 record, proposal = self._generate_one(i)
-            if proposal is None:
+            if proposal is None and self.config.strategy != "worker_only":
+                continue
+            if self.config.generate_only:
+                try:
+                    self._write_worker_prompt(i, proposal)
+                except Exception as exc:
+                    self._update(
+                        i,
+                        step=PipelineStep.ERROR,
+                        error=f"worker prompt build failed: {exc}",
+                        elapsed_s=time.time() - sample_t0,
+                    )
+                    continue
+                self._update(
+                    i,
+                    step=PipelineStep.GENERATED,
+                    elapsed_s=time.time() - sample_t0,
+                )
                 continue
             if self._slot_pool is not None:
                 # Dynamic slot assignment: each worker acquires a free (machine, gpu) slot
@@ -358,6 +396,25 @@ class BenchmarkPipeline:
             threads.append(t)
         for t in threads:
             t.join()
+
+    def _write_worker_prompt(self, i: int, proposal: str) -> Path:
+        """Write the Claude worker prompt for a generated proposal without running it."""
+        sample_dir = self.get_sample_dir(i)
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        task_context = self.task.task_context()
+        if self.config.strategy == "worker_only":
+            from benchmark.tasks.mle_bench import MleBenchTask
+            tmpl = _MLE_WORKER_ONLY_TEMPLATE if isinstance(self.task, MleBenchTask) \
+                else _MLS_WORKER_ONLY_TEMPLATE
+            worker_prompt = tmpl.format(TASK_CONTEXT=task_context)
+        else:
+            worker_prompt = _worker_prompt_template(self.task).format(
+                PROPOSAL_TEXT=proposal,
+                TASK_CONTEXT=task_context,
+            )
+        prompt_path = sample_dir / "worker_prompt.txt"
+        prompt_path.write_text(worker_prompt)
+        return prompt_path
 
     def _generate_one(
         self,
@@ -579,12 +636,13 @@ class BenchmarkPipeline:
                 run_sh.write_text(content)
 
         # Build worker prompt
-        task_context = self.task.task_context()
-        worker_prompt = _WORKER_PROMPT_TEMPLATE.format(
-            PROPOSAL_TEXT=proposal,
-            TASK_CONTEXT=task_context,
-        )
-        (sample_dir / "worker_prompt.txt").write_text(worker_prompt)
+        try:
+            self._write_worker_prompt(i, proposal)
+        except Exception as exc:
+            self._update(i, step=PipelineStep.ERROR,
+                         error=f"worker prompt build failed: {exc}",
+                         elapsed_s=time.time() - t0)
+            return
 
         # Run Claude Code CLI
         local_claude_cmd = [
@@ -592,7 +650,7 @@ class BenchmarkPipeline:
             "-p",
             "--output-format", "stream-json",
             "--verbose",
-            "--max-turns", "30",
+            "--max-turns", str(self.config.max_turns),
             "--allowedTools", "Bash,Read,Edit,Write",
         ]
 
@@ -615,7 +673,7 @@ class BenchmarkPipeline:
                     exports.append(f"export {k}='{v}'")
             remote_shell = (
                 f"{'; '.join(exports)}; cd '{workspace}' && {self.config.claude_cmd} -p"
-                f" --output-format stream-json --verbose --max-turns 30"
+                f" --output-format stream-json --verbose --max-turns {self.config.max_turns}"
                 f" --allowedTools Bash,Read,Edit,Write"
                 f" < '{prompt_file}'"
             )
@@ -631,15 +689,25 @@ class BenchmarkPipeline:
                     cwd=str(workspace), env=env,
                 )
 
+        _timeout = self.config.worker_timeout
         try:
-            proc.wait(timeout=WORKER_TIMEOUT)
+            proc.wait(timeout=_timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-            self._update(i, step=PipelineStep.ERROR,
-                         error=f"worker timeout after {WORKER_TIMEOUT}s",
-                         elapsed_s=time.time() - t0)
-            return
+            # Salvage: worker may have written result.json before being killed
+            if result_file.exists():
+                shutil.copy2(result_file, sample_dir / "result.json")
+                er = workspace / "editable_region.py"
+                if er.exists():
+                    shutil.copy2(er, sample_dir / "editable_region.py")
+            if not (sample_dir / "result.json").exists():
+                self._update(i, step=PipelineStep.ERROR,
+                             error=f"worker timeout after {_timeout}s",
+                             elapsed_s=time.time() - t0)
+                return
+            # Fall through to normal result parsing below
+            elapsed = time.time() - t0
         except BaseException:
             # Thread interrupted (KeyboardInterrupt, SystemExit, or sweep cancellation):
             # terminate the worker subprocess so it doesn't become an orphan.
